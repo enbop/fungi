@@ -8,7 +8,7 @@ default-run = "fungi"
 
 [features]
 default = ["wasi"]
-wasi = ["dep:rustls", "dep:wasmtime-cli"]
+wasi = ["dep:rustls", "dep:wasmtime-cli", "dep:wasmtime", "dep:fungi-runtime"]
 
 [dependencies]
 log = { workspace = true }
@@ -35,6 +35,8 @@ interprocess = { workspace = true }
 rand = { workspace = true }
 anyhow = { workspace = true }
 rustls = { workspace = true, optional = true, features = ["ring"] }
+fungi-runtime = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
 wasmtime-cli = { workspace = true, optional = true }
 
 [dev-dependencies]

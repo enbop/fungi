@@ -1456,6 +1456,7 @@ dependencies = [
  "fungi-config",
  "fungi-daemon",
  "fungi-daemon-grpc",
+ "fungi-runtime",
  "fungi-swarm",
  "fungi-util",
  "futures",
@@ -1473,6 +1474,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "wasmtime",
  "wasmtime-cli",
 ]
 
