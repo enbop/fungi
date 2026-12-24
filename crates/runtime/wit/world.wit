@@ -1,0 +1,4 @@
+package fungi:task-host;
+world task-host {
+    import fungi:runtime/tasks@0.1.0;
+}

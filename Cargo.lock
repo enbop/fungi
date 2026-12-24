@@ -1581,6 +1581,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fungi-runtime"
+version = "0.8.1"
+dependencies = [
+ "bytes",
+ "cap-primitives",
+ "tokio",
+ "wasmtime",
+ "wasmtime-wasi",
+]
+
+[[package]]
 name = "fungi-stream"
 version = "0.8.1"
 dependencies = [

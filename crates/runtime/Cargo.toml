@@ -1,0 +1,12 @@
+[package]
+name = "fungi-runtime"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+bytes = { workspace = true }
+cap-primitives = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+wasmtime = { workspace = true, features = ["component-model-async", "cranelift", "runtime", "std"] }
+wasmtime-wasi = { workspace = true, features = ["p2", "p3"] }
