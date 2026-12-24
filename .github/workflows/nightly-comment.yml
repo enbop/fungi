@@ -1,0 +1,74 @@
+name: Nightly from PR comment
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+# Trust upstream control of master. Local workflows inherit its event SHA, never the PR head.
+jobs:
+  authorize:
+    if: >-
+      github.repository == 'enbop/fungi' && github.repository_id == '667026379' &&
+      github.ref == 'refs/heads/master' && github.run_attempt == 1 &&
+      github.actor == 'enbop-dev' && github.actor_id == '274148099' &&
+      github.triggering_actor == github.actor &&
+      github.event.issue.pull_request && github.event.issue.state == 'closed' &&
+      github.event.comment.body == '/nightly'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    steps:
+      - name: Verify command and author
+        shell: bash
+        run: |
+          # Actions string comparisons ignore case. Match the original event exactly.
+          jq -e '
+            .action == "created" and .comment.body == "/nightly" and
+            .comment.user.login == "enbop-dev" and .comment.user.id == 274148099 and
+            .sender.login == .comment.user.login and .sender.id == .comment.user.id
+          ' "$GITHUB_EVENT_PATH"
+
+      - name: Require the merged PR and both test suites at the master tip
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr=$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")
+          gh api "repos/enbop/fungi/pulls/$pr" | jq -e --arg sha "$GITHUB_SHA" '
+            .merged == true and .base.repo.id == 667026379 and .base.ref == "master" and
+            .merge_commit_sha == $sha
+          '
+
+          for workflow in tests.yml android-tests.yml; do
+            echo "Checking $workflow for $GITHUB_SHA"
+            gh api "repos/enbop/fungi/actions/workflows/$workflow/runs?branch=master&event=push&head_sha=$GITHUB_SHA&per_page=1" |
+              jq -e --arg sha "$GITHUB_SHA" '
+                .workflow_runs[0] |
+                .head_repository.id == 667026379 and .head_branch == "master" and
+                .head_sha == $sha and .event == "push" and
+                .status == "completed" and .conclusion == "success"
+              '
+          done
+
+          gh api repos/enbop/fungi/branches/master | jq -e --arg sha "$GITHUB_SHA" '
+            .name == "master" and .commit.sha == $sha
+          '
+
+  # Desktop updates the tap after its matrix succeeds. Android publishes independently.
+  desktop:
+    needs: authorize
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    secrets:
+      TAP_REPO_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
+
+  android:
+    needs: authorize
+    permissions:
+      contents: write
+    uses: ./.github/workflows/android-release.yml
