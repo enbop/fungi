@@ -4,71 +4,173 @@ on:
   issue_comment:
     types: [created]
 
-permissions: {}
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
 
-# Trust upstream control of master. Local workflows inherit its event SHA, never the PR head.
 jobs:
   authorize:
     if: >-
       github.repository == 'enbop/fungi' && github.repository_id == '667026379' &&
-      github.ref == 'refs/heads/master' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/master' &&
       github.actor == 'enbop-dev' && github.actor_id == '274148099' &&
-      github.triggering_actor == github.actor &&
       github.event.issue.pull_request && github.event.issue.state == 'closed' &&
       github.event.comment.body == '/nightly'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-      actions: read
     steps:
-      - name: Verify command and author
-        shell: bash
-        run: |
-          # Actions string comparisons ignore case. Match the original event exactly.
-          jq -e '
-            .action == "created" and .comment.body == "/nightly" and
-            .comment.user.login == "enbop-dev" and .comment.user.id == 274148099 and
-            .sender.login == .comment.user.login and .sender.id == .comment.user.id
-          ' "$GITHUB_EVENT_PATH"
-
-      - name: Require the merged PR and both test suites at the master tip
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -I .github/scripts/nightly.py authorize
         env:
           GH_TOKEN: ${{ github.token }}
+
+  stage:
+    name: stage-${{ matrix.platform }}
+    needs: authorize
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu}
+          - {platform: linux-aarch64, os: ubuntu-22.04, target: aarch64-unknown-linux-gnu}
+          - {platform: macos-aarch64, os: macos-26, target: aarch64-apple-darwin}
+          - {platform: macos-x86_64, os: macos-26, target: x86_64-apple-darwin}
+          - {platform: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc}
+          - {platform: android-aarch64, os: ubuntu-22.04, target: aarch64-linux-android}
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+      ANDROID_NDK_VERSION: "29.0.13846066"
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      FUNGI_DIST_CHANNEL: nightly
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -I .github/scripts/nightly.py authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Install Linux dependencies
+        if: startsWith(matrix.platform, 'linux-')
         run: |
-          pr=$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")
-          gh api "repos/enbop/fungi/pulls/$pr" | jq -e --arg sha "$GITHUB_SHA" '
-            .merged == true and .base.repo.id == 667026379 and .base.ref == "master" and
-            .merge_commit_sha == $sha
-          '
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libayatana-appindicator3-dev protobuf-compiler
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew untap aws/tap || true
+          brew install protobuf
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          choco install nasm protoc
+          echo "C:\Program Files\NASM" >> $GITHUB_PATH
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add "$TARGET"
+      - name: Prepare Android
+        if: matrix.platform == 'android-aarch64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-33" "build-tools;34.0.0" "cmake;3.22.1" "ndk;$ANDROID_NDK_VERSION"
+          ndk="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          {
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_NDK_ROOT=$ndk"
+            echo "ANDROID_NDK=$ndk"
+          } >> "$GITHUB_ENV"
+          tools="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo '[target.aarch64-linux-android]'
+            echo "linker = \"$tools/aarch64-linux-android21-clang\""
+            echo "ar = \"$tools/llvm-ar\""
+          } >> ~/.cargo/config.toml
+          cargo install cargo-ndk
+      - name: Build nightly CLI
+        run: |
+          export FUNGI_BUILD_COMMIT="${GITHUB_SHA::12}"
+          FUNGI_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export FUNGI_BUILD_TIME
+          case "$PLATFORM" in
+            linux-aarch64)
+              cargo install cross
+              export CROSS_CONTAINER_OPTS="-e FUNGI_DIST_CHANNEL=nightly -e FUNGI_BUILD_COMMIT=$FUNGI_BUILD_COMMIT -e FUNGI_BUILD_TIME=$FUNGI_BUILD_TIME"
+              cross build --release --bin fungi --target "$TARGET" ;;
+            android-aarch64) cargo ndk -P 24 -t arm64-v8a build --bin fungi -r ;;
+            *) cargo build --release --bin fungi --target "$TARGET" ;;
+          esac
+      - run: python -I .github/scripts/nightly.py package
+      - name: Store nightly
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-${{ matrix.platform }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package
+          if-no-files-found: error
+          compression-level: 0
 
-          for workflow in tests.yml android-tests.yml; do
-            echo "Checking $workflow for $GITHUB_SHA"
-            gh api "repos/enbop/fungi/actions/workflows/$workflow/runs?branch=master&event=push&head_sha=$GITHUB_SHA&per_page=1" |
-              jq -e --arg sha "$GITHUB_SHA" '
-                .workflow_runs[0] |
-                .head_repository.id == 667026379 and .head_branch == "master" and
-                .head_sha == $sha and .event == "push" and
-                .status == "completed" and .conclusion == "success"
-              '
-          done
-
-          gh api repos/enbop/fungi/branches/master | jq -e --arg sha "$GITHUB_SHA" '
-            .name == "master" and .commit.sha == $sha
-          '
-
-  # Desktop updates the tap after its matrix succeeds. Android publishes independently.
-  desktop:
-    needs: authorize
+  # Once a publisher gets a runner, even a preflight failure needs a fresh
+  # authorized request. Reconcile any pending release before clearing its marker.
+  # Historical workflows and manual writers do not observe this concurrency group.
+  publish:
+    needs: stage
+    runs-on: ubuntu-latest
+    concurrency:
+      group: fungi-nightly-publish
+      cancel-in-progress: false
     permissions:
       contents: write
-    uses: ./.github/workflows/release.yml
-    secrets:
-      TAP_REPO_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
-
-  android:
-    needs: authorize
-    permissions:
-      contents: write
-    uses: ./.github/workflows/android-release.yml
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require tap access before publication
+        env:
+          TAP_REPO_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
+        run: test -n "$TAP_REPO_TOKEN" || { echo "::error::Missing TAP_REPO_TOKEN"; exit 1; }
+      - id: select
+        run: python3 -I .github/scripts/nightly.py select
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          artifact-ids: ${{ steps.select.outputs.ids }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}/downloads
+      - run: python3 -I .github/scripts/nightly.py verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Upload once. Never try to resume a partially written public release.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: publish-started
+          path: ${{ runner.temp }}/publish-started.json
+          if-no-files-found: error
+      - run: python3 -I .github/scripts/nightly.py publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Request nightly Homebrew update
+        env:
+          GH_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
+        run: |
+          gh api --method POST repos/enbop/homebrew-fungi/dispatches --input - <<'JSON'
+          {"event_type":"update_fungi_tap","client_payload":{"channel":"nightly"}}
+          JSON

@@ -23,6 +23,10 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
+    - name: Test nightly staging and publication offline
+      if: runner.os == 'Linux'
+      run: python3 -m unittest discover -s .github/scripts -p test_nightly.py
+
     - name: Set up Rust
       shell: bash
       run: rustup update stable --no-self-update && rustup default stable
