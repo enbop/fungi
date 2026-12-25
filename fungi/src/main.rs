@@ -15,8 +15,6 @@ fn main() -> Result<()> {
 
     match fungi_args.command {
         #[cfg(feature = "wasi")]
-        // wasmtime commands
-        // env_logger and tokio runtime have been initialized in wasmtime commands
         Commands::Run(c) => {
             rustls::crypto::ring::default_provider()
                 .install_default()
@@ -25,8 +23,12 @@ fn main() -> Result<()> {
                         "Rustls crypto provider was initialized before Wasmtime startup"
                     )
                 })?;
-            c.execute()
-                .map_err(|error| anyhow::Error::from_boxed(error.into_boxed_dyn_error()))?
+            let result = if c.tasks {
+                block_on(fungi_run::run_with_tasks(c.command))
+            } else {
+                c.command.execute()
+            };
+            result.map_err(|error| anyhow::Error::from_boxed(error.into_boxed_dyn_error()))?
         }
 
         // fungi commands

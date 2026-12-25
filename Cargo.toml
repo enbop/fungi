@@ -6,6 +6,7 @@ members = [
     "crates/config",
     "crates/config-migrate",
     "crates/daemon",
+    "crates/runtime",
     "crates/stream",
     "crates/swarm",
     "crates/util",
@@ -26,6 +27,7 @@ log = "0.4"
 once_cell = "1"
 anyhow = "1"
 bytes = "1"
+cap-primitives = "4"
 cap-std = "3.4"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
@@ -59,6 +61,8 @@ tonic-prost-build = "0.14.2"
 typed-path = "0.12"
 ulid = "1"
 void = "1"
+wasmtime = { version = "48.0.9", default-features = false }
+wasmtime-wasi = { version = "48.0.9", default-features = false }
 wasmtime-cli = { version = "48.0.9", default-features = false, features = [
     "run",
     "wasi-nn",
@@ -112,6 +116,7 @@ fungi-config = { path = "crates/config" }
 fungi-config-migrate = { path = "crates/config-migrate" }
 fungi-daemon = { path = "crates/daemon" }
 fungi-daemon-grpc = { path = "crates/daemon-grpc" }
+fungi-runtime = { path = "crates/runtime" }
 fungi-stream = { path = "crates/stream" }
 fungi-swarm = { path = "crates/swarm" }
 fungi-util = { path = "crates/util" }
