@@ -87,7 +87,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
-          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-33" "build-tools;34.0.0" "cmake;3.22.1" "ndk;$ANDROID_NDK_VERSION"
+          sdkmanager="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          # Ignore SIGPIPE from yes, but require sdkmanager to succeed.
+          (set +o pipefail; yes | "$sdkmanager" --licenses)
+          "$sdkmanager" "platforms;android-33" "build-tools;34.0.0" "cmake;3.22.1" "ndk;$ANDROID_NDK_VERSION"
           ndk="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
           {
             echo "ANDROID_NDK_HOME=$ndk"
