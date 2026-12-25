@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -49,6 +51,31 @@ class StageTests(unittest.TestCase):
         with patch.object(nightly, "items", return_value=[dict(name="publish-started")]):
             with self.assertRaisesRegex(SystemExit, "already attempted"):
                 nightly.select()
+
+    @unittest.skipUnless(shutil.which("rustc"), "requires rustc")
+    def test_optimized_build_info_emits_marker(self):
+        source = ('#[path = "crates/config/src/build_info.rs"] mod info; '
+                  'fn main() { println!("{}", info::build_commit()); }')
+        env = dict(os.environ, CARGO_PKG_VERSION=nightly.VERSION, FUNGI_DIST_CHANNEL="nightly",
+                   FUNGI_BUILD_COMMIT=nightly.SHA[:12])
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "probe"
+            subprocess.run(["rustc", "--edition=2024", "-O", "-Clto", "-Cstrip=symbols",
+                            "-Adead_code", "-", "-o", binary], input=source, text=True, env=env, check=True)
+            nightly.check_build_marker(binary.read_bytes())
+
+    def test_build_marker_is_independent_of_cli_literal_layout(self):
+        sha = nightly.SHA[:12]
+        version = nightly.VERSION
+        split = f"{sha}2025-01-01T00:00:00Znightly".encode()
+        marker = f"\0fungi-build-v1:{version}:nightly:{sha}\0".encode()
+        nightly.check_build_marker(split + marker)
+        legacy = f"version: {version}\n{sha}nightly".encode()
+        for invalid in (b"", marker.replace(b"nightly", b"stable"),
+                        marker.replace(sha.encode(), b"b" * 12),
+                        marker.replace(version.encode(), b"0.0.0"), marker[:-1]):
+            with self.subTest(marker=invalid), self.assertRaisesRegex(SystemExit, "build marker"):
+                nightly.check_build_marker(split + legacy + invalid)
 
     def test_binary_headers(self):
         elf = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + bytes.fromhex("0300b700") + bytes(44)

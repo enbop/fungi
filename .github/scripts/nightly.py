@@ -221,6 +221,11 @@ def check_executable(platform, binary):
     require(valid, f"Wrong executable format or architecture for {platform}")
 
 
+def check_build_marker(binary):
+    marker = f"\0fungi-build-v1:{VERSION}:nightly:{SHA[:12]}\0".encode()
+    require(marker in binary, "Unexpected build marker")
+
+
 def verify():
     root = TEMP / "downloads"
     names = json.loads((TEMP / "selection.json").read_text())
@@ -246,8 +251,8 @@ def verify():
                     and 0 < member.size < 200_000_000, "Unexpected archive member")
             binary = tar.extractfile(member).read()
             check_executable(platform, binary)
-            require(tar.next() is None and f"{SHA[:12]}nightly".encode() in binary
-                    and f"version: {VERSION}\n".encode() in binary, "Unexpected build markers")
+            check_build_marker(binary)
+            require(tar.next() is None, "Unexpected extra archive member")
         for filename, checksum in expected["files"].items():
             assets[filename] = (str(folder / filename), (folder / filename).stat().st_size, "sha256:" + checksum)
     require(len(assets) == 12, "Incomplete nightly")
