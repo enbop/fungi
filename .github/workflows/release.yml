@@ -1,22 +1,10 @@
 name: "Release"
 
 on:
-  workflow_call:
-    secrets:
-      TAP_REPO_TOKEN:
-        required: false
-  workflow_dispatch:
   push:
-    tags:
-      - "v*"
-      - "nightly"
-
-concurrency:
-  group: desktop-release-${{ github.event_name == 'push' && github.ref != 'refs/tags/nightly' && github.run_id || 'nightly' }}
-  cancel-in-progress: false
+    tags: ["v*"]
 
 env:
-  NIGHTLY: ${{ github.event_name == 'issue_comment' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/tags/nightly' }}
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   AWS_LC_SYS_PREBUILT_NASM: "1"
 
@@ -51,16 +39,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      - name: Verify authorized nightly checkout
-        if: github.event_name == 'issue_comment'
-        shell: bash
-        run: |
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          gh api repos/enbop/fungi/branches/master | jq -e --arg sha "$GITHUB_SHA" '
-            .name == "master" and .commit.sha == $sha
-          '
-
       - name: Install Linux dependencies
         if: matrix.os == 'ubuntu-22.04'
         run: |
@@ -93,11 +71,7 @@ jobs:
       - name: Build Rust CLI
         shell: bash
         run: |
-          if [ "$NIGHTLY" = "true" ]; then
-            export FUNGI_DIST_CHANNEL="nightly"
-          else
-            export FUNGI_DIST_CHANNEL="stable"
-          fi
+          export FUNGI_DIST_CHANNEL="stable"
           export FUNGI_BUILD_COMMIT="${GITHUB_SHA::12}"
           export FUNGI_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "Building fungi channel=$FUNGI_DIST_CHANNEL commit=$FUNGI_BUILD_COMMIT time=$FUNGI_BUILD_TIME"
@@ -140,42 +114,21 @@ jobs:
             shasum -a 256 fungi-${{ matrix.platform-name }}.tar.gz > fungi-${{ matrix.platform-name }}.tar.gz.sha256
           fi
 
-      - name: Update nightly release notes
-        if: env.NIGHTLY == 'true' && matrix.platform-name == 'linux-x86_64'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          gh release edit nightly \
-            --title "Nightly Build" \
-            --notes "Latest development build from commit ${{ github.sha }} (${BUILD_DATE})" \
-            --target "${{ github.sha }}" || true
-
       - name: GH publish
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ "$NIGHTLY" = "true" ]; then
-            RELEASE_TAG="nightly"
-          else
-            RELEASE_TAG="${{ github.ref_name }}"
-          fi
-          
-          gh release upload -R ${{ github.repository }} --clobber $RELEASE_TAG fungi-${{ matrix.platform-name }}.tar.gz
-          gh release upload -R ${{ github.repository }} --clobber $RELEASE_TAG fungi-${{ matrix.platform-name }}.tar.gz.sha256
+          gh release upload -R ${{ github.repository }} --clobber "$GITHUB_REF_NAME" fungi-${{ matrix.platform-name }}.tar.gz
+          gh release upload -R ${{ github.repository }} --clobber "$GITHUB_REF_NAME" fungi-${{ matrix.platform-name }}.tar.gz.sha256
           
           if [ -f fungi_daemon.proto ]; then
-            gh release upload -R ${{ github.repository }} --clobber $RELEASE_TAG fungi_daemon.proto
+            gh release upload -R ${{ github.repository }} --clobber "$GITHUB_REF_NAME" fungi_daemon.proto
           fi
 
   update_homebrew_tap:
     name: Update Homebrew tap
     needs: release_build_and_publish
-    if: >-
-      (github.event_name == 'issue_comment' && github.run_attempt == 1) ||
-      (github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/tags/nightly'))
     permissions: {}
     runs-on: ubuntu-latest
     steps:
@@ -184,19 +137,11 @@ jobs:
           TAP_REPO_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
         run: |
           if [ -z "$TAP_REPO_TOKEN" ]; then
-            if [ "$GITHUB_EVENT_NAME" = "issue_comment" ]; then
-              echo "::error::TAP_REPO_TOKEN is required for a nightly comment."
-              exit 1
-            fi
             echo "TAP_REPO_TOKEN is not set; skipping tap update."
             exit 0
           fi
 
-          if [ "$NIGHTLY" = "true" ]; then
-            payload='{"event_type":"update_fungi_tap","client_payload":{"channel":"nightly"}}'
-          else
-            payload='{"event_type":"update_fungi_tap","client_payload":{"channel":"stable"}}'
-          fi
+          payload='{"event_type":"update_fungi_tap","client_payload":{"channel":"stable"}}'
 
           curl -fsSL -X POST \
             -H "Accept: application/vnd.github+json" \

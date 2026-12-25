@@ -1,19 +1,10 @@
 name: "Android Release"
 
 on:
-  workflow_call:
-  workflow_dispatch:
   push:
-    tags:
-      - "v*"
-      - "nightly"
-
-concurrency:
-  group: android-release-${{ github.event_name == 'push' && github.ref != 'refs/tags/nightly' && github.run_id || 'nightly' }}
-  cancel-in-progress: false
+    tags: ["v*"]
 
 env:
-  NIGHTLY: ${{ github.event_name == 'issue_comment' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/tags/nightly' }}
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   AWS_LC_SYS_PREBUILT_NASM: "1"
   ANDROID_NDK_VERSION: "29.0.13846066"
@@ -28,16 +19,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-
-      - name: Verify authorized nightly checkout
-        if: github.event_name == 'issue_comment'
-        shell: bash
-        run: |
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          gh api repos/enbop/fungi/branches/master | jq -e --arg sha "$GITHUB_SHA" '
-            .name == "master" and .commit.sha == $sha
-          '
 
       - name: Setup Android SDK and NDK
         run: |
@@ -75,11 +56,7 @@ jobs:
       - name: Build Rust CLI for Android
         shell: bash
         run: |
-          if [ "$NIGHTLY" = "true" ]; then
-            export FUNGI_DIST_CHANNEL="nightly"
-          else
-            export FUNGI_DIST_CHANNEL="stable"
-          fi
+          export FUNGI_DIST_CHANNEL="stable"
           export FUNGI_BUILD_COMMIT="${GITHUB_SHA::12}"
           export FUNGI_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "Building fungi Android channel=$FUNGI_DIST_CHANNEL commit=$FUNGI_BUILD_COMMIT time=$FUNGI_BUILD_TIME"
@@ -96,10 +73,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ "$NIGHTLY" = "true" ]; then
-            RELEASE_TAG="nightly"
-          else
-            RELEASE_TAG="${{ github.ref_name }}"
-          fi
-          
-          gh release upload -R ${{ github.repository }} --clobber $RELEASE_TAG fungi-android-aarch64.tar.gz
+          gh release upload -R ${{ github.repository }} --clobber "$GITHUB_REF_NAME" fungi-android-aarch64.tar.gz
