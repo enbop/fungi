@@ -5,101 +5,16 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - "v*"
       - "nightly"
 
 concurrency:
-  group: android-release-${{ github.event_name == 'push' && github.ref != 'refs/tags/nightly' && github.run_id || 'nightly' }}
+  group: android-release-nightly
   cancel-in-progress: false
 
-env:
-  NIGHTLY: ${{ github.event_name == 'issue_comment' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/tags/nightly' }}
-  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  AWS_LC_SYS_PREBUILT_NASM: "1"
-  ANDROID_NDK_VERSION: "29.0.13846066"
-
 jobs:
-  android_release_build:
-    name: Android release build
-    runs-on: ubuntu-22.04
+  nightly:
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-
-      - name: Verify authorized nightly checkout
-        if: github.event_name == 'issue_comment'
-        shell: bash
-        run: |
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          gh api repos/enbop/fungi/branches/master | jq -e --arg sha "$GITHUB_SHA" '
-            .name == "master" and .commit.sha == $sha
-          '
-
-      - name: Setup Android SDK and NDK
-        run: |
-          # Accept Android SDK licenses and update SDK first
-          yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses && yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager --update
-          
-          # Install required SDK components
-          ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "platforms;android-33" "build-tools;34.0.0" "cmake;3.22.1" "ndk;${{ env.ANDROID_NDK_VERSION }}"
-          
-          # Set Android environment variables
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${{ env.ANDROID_NDK_VERSION }}" >> $GITHUB_ENV
-          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/${{ env.ANDROID_NDK_VERSION }}" >> $GITHUB_ENV
-          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/${{ env.ANDROID_NDK_VERSION }}" >> $GITHUB_ENV
-
-      - name: Install protobuf compiler
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-
-      - name: Install Rust
-        shell: bash
-        run: |
-          rustup update stable --no-self-update && rustup default stable
-          rustup target add aarch64-linux-android
-
-      - name: Setup Rust for Android
-        run: |
-          echo "[target.aarch64-linux-android]" >> ~/.cargo/config.toml
-          echo "linker = \"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang\"" >> ~/.cargo/config.toml
-          echo "ar = \"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar\"" >> ~/.cargo/config.toml
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk
-
-      - name: Build Rust CLI for Android
-        shell: bash
-        run: |
-          if [ "$NIGHTLY" = "true" ]; then
-            export FUNGI_DIST_CHANNEL="nightly"
-          else
-            export FUNGI_DIST_CHANNEL="stable"
-          fi
-          export FUNGI_BUILD_COMMIT="${GITHUB_SHA::12}"
-          export FUNGI_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          echo "Building fungi Android channel=$FUNGI_DIST_CHANNEL commit=$FUNGI_BUILD_COMMIT time=$FUNGI_BUILD_TIME"
-          cargo ndk -P 24 -t arm64-v8a build --bin fungi -r
-
-      - name: Prepare Artifacts (Android)
-        shell: bash
-        run: |
-          cp target/aarch64-linux-android/release/fungi libfungi.so
-          tar -czf fungi-android-aarch64.tar.gz libfungi.so
-
-      - name: GH publish
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ "$NIGHTLY" = "true" ]; then
-            RELEASE_TAG="nightly"
-          else
-            RELEASE_TAG="${{ github.ref_name }}"
-          fi
-          
-          gh release upload -R ${{ github.repository }} --clobber $RELEASE_TAG fungi-android-aarch64.tar.gz
+    uses: ./.github/workflows/build-release.yml
+    with:
+      target: android-nightly
