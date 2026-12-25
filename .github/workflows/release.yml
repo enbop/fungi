@@ -8,174 +8,26 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - "v*"
       - "nightly"
 
 concurrency:
-  group: desktop-release-${{ github.event_name == 'push' && github.ref != 'refs/tags/nightly' && github.run_id || 'nightly' }}
+  group: desktop-release-nightly
   cancel-in-progress: false
 
-env:
-  NIGHTLY: ${{ github.event_name == 'issue_comment' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/tags/nightly' }}
-  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  AWS_LC_SYS_PREBUILT_NASM: "1"
-
 jobs:
-  release_build_and_publish:
-    name: Release build and publish
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - rust-target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-            platform-name: linux-x86_64
-          - rust-target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04
-            cross: true
-            platform-name: linux-aarch64
-          - rust-target: aarch64-apple-darwin
-            os: macos-26
-            platform-name: macos-aarch64
-          - rust-target: x86_64-apple-darwin
-            os: macos-26
-            platform-name: macos-x86_64
-          - rust-target: x86_64-pc-windows-msvc
-            os: windows-latest
-            platform-name: windows-x86_64
+  nightly:
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-
-      - name: Verify authorized nightly checkout
-        if: github.event_name == 'issue_comment'
-        shell: bash
-        run: |
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          gh api repos/enbop/fungi/branches/master | jq -e --arg sha "$GITHUB_SHA" '
-            .name == "master" and .commit.sha == $sha
-          '
-
-      - name: Install Linux dependencies
-        if: matrix.os == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libayatana-appindicator3-dev protobuf-compiler
-
-      - name: Install macOS dependencies
-        if: startsWith(matrix.os, 'macos-')
-        run: |
-          brew untap aws/tap || true
-          brew install protobuf
-
-      - name: Install Windows dependencies (NASM)
-        if: matrix.os == 'windows-latest'
-        run: |
-          choco install nasm protoc
-          echo "C:\Program Files\NASM" >> $GITHUB_PATH
-        shell: powershell
-
-      - name: Install Rust
-        shell: bash
-        run: |
-          rustup update stable --no-self-update && rustup default stable
-          rustup target add ${{ matrix.rust-target }}
-
-      - name: Install cross
-        if: ${{ matrix.cross }}
-        run: cargo install cross
-
-      - name: Build Rust CLI
-        shell: bash
-        run: |
-          if [ "$NIGHTLY" = "true" ]; then
-            export FUNGI_DIST_CHANNEL="nightly"
-          else
-            export FUNGI_DIST_CHANNEL="stable"
-          fi
-          export FUNGI_BUILD_COMMIT="${GITHUB_SHA::12}"
-          export FUNGI_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          echo "Building fungi channel=$FUNGI_DIST_CHANNEL commit=$FUNGI_BUILD_COMMIT time=$FUNGI_BUILD_TIME"
-
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            export CROSS_CONTAINER_OPTS="${CROSS_CONTAINER_OPTS:-} -e FUNGI_DIST_CHANNEL=$FUNGI_DIST_CHANNEL -e FUNGI_BUILD_COMMIT=$FUNGI_BUILD_COMMIT -e FUNGI_BUILD_TIME=$FUNGI_BUILD_TIME"
-            cross build --release --bin fungi --target ${{ matrix.rust-target }}
-          else
-            cargo build --release --bin fungi --target ${{ matrix.rust-target }}
-          fi
-
-      - name: Prepare Artifacts (Linux/macOS)
-        if: matrix.os != 'windows-latest'
-        shell: bash
-        run: |
-          # Use a dist directory to avoid conflict with the 'fungi' directory in the root
-          mkdir -p dist
-          cp target/${{ matrix.rust-target }}/release/fungi dist/fungi
-          tar -czf fungi-${{ matrix.platform-name }}.tar.gz -C dist fungi
-
-      - name: Prepare Artifacts (Windows)
-        if: matrix.os == 'windows-latest'
-        shell: bash
-        run: |
-          cp target/${{ matrix.rust-target }}/release/fungi.exe fungi.exe
-          tar -czf fungi-${{ matrix.platform-name }}.tar.gz fungi.exe
-
-      - name: Copy proto file
-        if: matrix.platform-name == 'linux-x86_64'
-        shell: bash
-        run: |
-          cp crates/daemon-grpc/proto/fungi_daemon.proto fungi_daemon.proto
-
-      - name: Generate artifact checksum
-        shell: bash
-        run: |
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum fungi-${{ matrix.platform-name }}.tar.gz > fungi-${{ matrix.platform-name }}.tar.gz.sha256
-          else
-            shasum -a 256 fungi-${{ matrix.platform-name }}.tar.gz > fungi-${{ matrix.platform-name }}.tar.gz.sha256
-          fi
-
-      - name: Update nightly release notes
-        if: env.NIGHTLY == 'true' && matrix.platform-name == 'linux-x86_64'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-          gh release edit nightly \
-            --title "Nightly Build" \
-            --notes "Latest development build from commit ${{ github.sha }} (${BUILD_DATE})" \
-            --target "${{ github.sha }}" || true
-
-      - name: GH publish
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ "$NIGHTLY" = "true" ]; then
-            RELEASE_TAG="nightly"
-          else
-            RELEASE_TAG="${{ github.ref_name }}"
-          fi
-          
-          gh release upload -R ${{ github.repository }} --clobber $RELEASE_TAG fungi-${{ matrix.platform-name }}.tar.gz
-          gh release upload -R ${{ github.repository }} --clobber $RELEASE_TAG fungi-${{ matrix.platform-name }}.tar.gz.sha256
-          
-          if [ -f fungi_daemon.proto ]; then
-            gh release upload -R ${{ github.repository }} --clobber $RELEASE_TAG fungi_daemon.proto
-          fi
+    uses: ./.github/workflows/build-release.yml
+    with:
+      target: desktop-nightly
 
   update_homebrew_tap:
     name: Update Homebrew tap
-    needs: release_build_and_publish
+    needs: nightly
     if: >-
       (github.event_name == 'issue_comment' && github.run_attempt == 1) ||
-      (github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/tags/nightly'))
+      (github.event_name == 'push' && github.ref == 'refs/tags/nightly')
     permissions: {}
     runs-on: ubuntu-latest
     steps:
@@ -192,12 +44,7 @@ jobs:
             exit 0
           fi
 
-          if [ "$NIGHTLY" = "true" ]; then
-            payload='{"event_type":"update_fungi_tap","client_payload":{"channel":"nightly"}}'
-          else
-            payload='{"event_type":"update_fungi_tap","client_payload":{"channel":"stable"}}'
-          fi
-
+          payload='{"event_type":"update_fungi_tap","client_payload":{"channel":"nightly"}}'
           curl -fsSL -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${TAP_REPO_TOKEN}" \
