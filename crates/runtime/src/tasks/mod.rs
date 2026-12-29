@@ -1,5 +1,4 @@
 use std::{
-    future::Future,
     pin::Pin,
     sync::Arc,
     task::{Context as PollContext, Poll},
@@ -8,8 +7,7 @@ use std::{
 use bytes::BytesMut;
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
-    task::AbortHandle,
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use wasmtime::{
     AsContextMut, Result, StoreContextMut,
@@ -25,9 +23,8 @@ use wasmtime_wasi::{
     p2::{OutputStream, StreamError},
 };
 
-mod command;
 mod loader;
-use command::run_command;
+use crate::execution::{Handle, Outcome};
 use loader::Loader;
 
 const CHUNK: usize = 4096;
@@ -75,45 +72,14 @@ pub fn add_to_linker<T: WasiView + 'static>(linker: &mut Linker<T>, parent: &mut
 }
 
 pub struct Task {
+    handle: Handle,
+    // Completed tasks still occupy a slot until the guest drops the resource.
     _slot: OwnedSemaphorePermit,
-    abort: AbortHandle,
-    status: watch::Receiver<Option<ExitStatus>>,
-}
-
-impl Task {
-    fn launch(
-        slot: OwnedSemaphorePermit,
-        command: impl Future<Output = Result<u32>> + Send + 'static,
-    ) -> Self {
-        let (send, status) = watch::channel(None);
-        let running = tokio::spawn(command);
-        let abort = running.abort_handle();
-        tokio::spawn(async move {
-            let status = match running.await {
-                Ok(Ok(code)) => ExitStatus::Exited(code),
-                Err(error) if error.is_cancelled() => ExitStatus::Cancelled,
-                Ok(Err(error)) => {
-                    eprintln!("WASI task failed: {error:#}");
-                    ExitStatus::Failed
-                }
-                Err(error) => {
-                    eprintln!("WASI task runner failed: {error:#}");
-                    ExitStatus::Failed
-                }
-            };
-            let _ = send.send(Some(status));
-        });
-        Self {
-            _slot: slot,
-            abort,
-            status,
-        }
-    }
 }
 
 impl Drop for Task {
     fn drop(&mut self) {
-        self.abort.abort();
+        // Preserve the public Task: Drop bound. Dropping the handle requests cancellation.
     }
 }
 
@@ -121,7 +87,7 @@ impl tasks::Host for ResourceTable {}
 
 impl tasks::HostTask for ResourceTable {
     fn cancel(&mut self, handle: Resource<Task>) -> Result<()> {
-        self.get(&handle)?.abort.abort();
+        self.get(&handle)?.handle.cancel();
         Ok(())
     }
 
@@ -133,10 +99,13 @@ impl tasks::HostTask for ResourceTable {
 
 impl<T> tasks::HostTaskWithStore<T> for HasSelf<ResourceTable> {
     async fn wait(store: &Accessor<T, Self>, handle: Resource<Task>) -> Result<ExitStatus> {
-        let mut status = store.with(|mut access| {
-            Ok::<_, wasmtime::Error>(access.get().get(&handle)?.status.clone())
-        })?;
-        Ok(status.wait_for(Option::is_some).await?.unwrap())
+        let wait =
+            store.with(|mut access| access.get().get(&handle).map(|task| task.handle.wait()))?;
+        Ok(match wait.await? {
+            Outcome::Exited(code) => ExitStatus::Exited(code),
+            Outcome::Cancelled => ExitStatus::Cancelled,
+            Outcome::Failed => ExitStatus::Failed,
+        })
     }
 }
 
@@ -203,8 +172,8 @@ impl<T> tasks::HostWithStore<T> for HasSelf<ResourceTable> {
 
             let mut wasi = wasi.build();
             *wasi.filesystem() = filesystem;
-            let child = Task::launch(slot, async move {
-                let code = run_command(&executable, wasi).await;
+            let handle = Handle::launch(async move {
+                let code = executable.run(wasi).await;
                 // The P2 output adapters buffer writes. Flush before closing the streams.
                 let (output, errors) =
                     tokio::join!(flush_output(flush_out), flush_output(flush_err));
@@ -216,7 +185,10 @@ impl<T> tasks::HostWithStore<T> for HasSelf<ResourceTable> {
                     }
                 })
             });
-            let child = store.get().push(child)?;
+            let child = store.get().push(Task {
+                handle,
+                _slot: slot,
+            })?;
             Ok(Ok(Spawned {
                 child,
                 stdout,
@@ -302,35 +274,46 @@ mod tests {
     use std::{future::pending, time::Duration};
     use tokio::{sync::oneshot, time::timeout};
 
-    #[tokio::test]
-    async fn wait_can_be_repeated_after_cancel() {
-        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let task = Task::launch(slot, pending());
-        task.abort.abort();
-        let mut status = task.status.clone();
-        for _ in 0..2 {
-            let exit = timeout(Duration::from_secs(1), status.wait_for(Option::is_some))
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(*exit, Some(ExitStatus::Cancelled)));
-        }
+    #[test]
+    fn task_implements_drop() {
+        #[allow(drop_bounds)]
+        fn requires_drop<T: Drop>() {}
+        requires_drop::<Task>();
     }
 
     #[tokio::test]
-    async fn dropping_a_task_cancels_its_command() {
-        let (send, closed) = oneshot::channel::<()>();
-        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let task = Task::launch(slot, async move {
-            let _send = send;
-            pending().await
-        });
+    async fn completed_task_holds_its_slot_until_drop() -> Result<()> {
+        let slots = Arc::new(Semaphore::new(1));
+        let task = Task {
+            handle: Handle::launch(async { Ok(0) }),
+            _slot: slots.clone().try_acquire_owned()?,
+        };
+        assert_eq!(task.handle.wait().await?, Outcome::Exited(0));
+        assert_eq!(slots.available_permits(), 0);
         drop(task);
-        assert!(
-            timeout(Duration::from_secs(1), closed)
-                .await
-                .unwrap()
-                .is_err()
+        assert_eq!(slots.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_a_task_cancels_its_command_with_a_waiter() -> Result<()> {
+        let (started, ready) = oneshot::channel();
+        let slots = Arc::new(Semaphore::new(1));
+        let task = Task {
+            handle: Handle::launch(async move {
+                started.send(()).unwrap();
+                pending().await
+            }),
+            _slot: slots.clone().try_acquire_owned()?,
+        };
+        ready.await?;
+        let waiting = task.handle.wait();
+        drop(task);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(
+            timeout(Duration::from_secs(1), waiting).await??,
+            Outcome::Cancelled
         );
+        Ok(())
     }
 }

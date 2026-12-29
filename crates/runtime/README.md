@@ -43,16 +43,18 @@ Host and parent bindings share the [same WIT world](wit/world.wit).
   `wait().await` return the same final status, including nonzero exit codes.
 - **Execution.** The [host](src/tasks/mod.rs) schedules tasks in the same
   process. Up to 16 slots per parent cover loading and live handles, including
-  completed tasks until released. The loader compiles each component on demand
-  (up to 64 MiB). Children share a separate engine. The [executor](src/tasks/command.rs)
-  limits each child to 200 million fuel units and each linear memory to 64 MiB.
+  completed tasks until released. The [loader](src/tasks/loader.rs) accepts
+  authorized components up to 64 MiB. The [execution layer](src/execution/command.rs)
+  compiles them on demand with a separate engine shared by the parent's children.
+  Each run gets 200 million fuel units and a 64 MiB limit per linear memory.
   CLI execution budgets apply to the parent independently.
 
 ## Check the contract
 
 The [test component](examples/parent/src/bin/contract.rs) checks filesystem
 inheritance across mounts, environment isolation, path errors, arguments, a
-160 KiB stdio round trip, nonzero exit, repeated waits and cancellation.
+160 KiB stdio round trip, nonzero exit, traps, repeated waits and cancellation.
+The deliberate child trap logs a failure on the host before the final success message.
 
 ```sh
 data_dir=$(mktemp -d)

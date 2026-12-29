@@ -6,23 +6,20 @@ use std::{
 };
 
 use cap_primitives::fs;
-use wasmtime::{
-    Config, Engine, Result,
-    component::{Component, Linker, ResourceTable},
-};
+use wasmtime::{Result, component::ResourceTable};
 use wasmtime_wasi::{
     filesystem::{Descriptor, WasiFilesystemCtx, WasiFilesystemCtxView},
-    p2::bindings::CommandPre,
     p3::bindings::filesystem::preopens,
 };
 
-use super::{SpawnError, command::Context};
+use super::SpawnError;
+use crate::execution::{Command, CommandEngine};
 
 const MAX_COMPONENT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) struct Loader {
     directories: Vec<(PathBuf, Arc<File>)>,
-    linker: Linker<Context>,
+    engine: CommandEngine,
 }
 
 impl Loader {
@@ -49,13 +46,9 @@ impl Loader {
             directories.push((prefix, dir.dir));
         }
         directories.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.components().count()));
-        // Children share a fuel-metered engine independent of the parent CLI flags.
-        let engine = Engine::new(Config::new().consume_fuel(true))?;
-        let mut linker = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         Ok(Self {
             directories,
-            linker,
+            engine: CommandEngine::new()?,
         })
     }
 
@@ -83,7 +76,7 @@ impl Loader {
         Ok(file)
     }
 
-    pub fn prepare(&self, path: &str) -> Result<CommandPre<Context>, SpawnError> {
+    pub fn prepare(&self, path: &str) -> Result<Command, SpawnError> {
         let mut bytes = Vec::new();
         self.open(path)?
             .take(MAX_COMPONENT_BYTES + 1)
@@ -92,11 +85,8 @@ impl Loader {
         if bytes.len() as u64 > MAX_COMPONENT_BYTES {
             return Err(SpawnError::InvalidExecutable);
         }
-        let component = Component::from_binary(self.linker.engine(), &bytes)
-            .map_err(|_| SpawnError::InvalidExecutable)?;
-        self.linker
-            .instantiate_pre(&component)
-            .and_then(CommandPre::new)
+        self.engine
+            .prepare(&bytes)
             .map_err(|_| SpawnError::InvalidExecutable)
     }
 }
