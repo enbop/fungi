@@ -1,7 +1,12 @@
 //! Apply DNS authorization to every outbound address, including addresses
 //! added by behaviours (Identify, mDNS, DCUtR) after Fungi builds its dial plan.
+#[cfg(any(target_os = "android", test))]
+mod android;
+
 use super::relay::RelayPeers;
 use crate::State;
+#[cfg(any(not(target_os = "android"), test))]
+use libp2p::dns;
 use libp2p::{
     Multiaddr, PeerId, Transport,
     core::{
@@ -9,7 +14,6 @@ use libp2p::{
         transport::{Boxed, DialOpts, ListenerId, TransportError, TransportEvent},
         upgrade::Version,
     },
-    dns,
     identity::Keypair,
     multiaddr::Protocol,
     noise, quic, tcp, yamux,
@@ -30,6 +34,9 @@ pub(super) struct ConfiguredDns {
 
 impl ConfiguredDns {
     pub(super) fn new(key: &Keypair, state: State, relays: RelayPeers) -> anyhow::Result<Self> {
+        #[cfg(target_os = "android")]
+        let inner = android::wrap(direct(key)?);
+        #[cfg(not(target_os = "android"))]
         let inner = with_dns(key, dns::tokio::Transport::system)?;
         Ok(Self {
             inner,
@@ -49,30 +56,31 @@ impl ConfiguredDns {
 }
 
 // Mirror SwarmBuilder's TCP and QUIC stack so the policy can run immediately
-// outside the resolver. A missing resolver configuration (e.g. on Android)
-// disables only DNS. Do not substitute a public resolver.
+// outside the resolver.
+fn direct(key: &Keypair) -> anyhow::Result<Direct> {
+    let tcp = tcp::tokio::Transport::new(tcp::Config::default())
+        .upgrade(Version::V1Lazy)
+        .authenticate(noise::Config::new(key)?)
+        .multiplex(yamux::Config::default())
+        .map(|(peer, mux), _| (peer, StreamMuxerBox::new(mux)));
+    let quic = quic::tokio::Transport::new(quic::Config::new(key))
+        .map(|(peer, mux), _| (peer, StreamMuxerBox::new(mux)));
+    Ok(tcp
+        .or_transport(quic)
+        .map(|out, _| out.into_inner())
+        .boxed())
+}
+
+#[cfg(any(not(target_os = "android"), test))]
 fn with_dns(
     key: &Keypair,
     resolver: impl FnOnce(Direct) -> io::Result<dns::tokio::Transport<Direct>>,
 ) -> anyhow::Result<Direct> {
-    let direct = || -> anyhow::Result<Direct> {
-        let tcp = tcp::tokio::Transport::new(tcp::Config::default())
-            .upgrade(Version::V1Lazy)
-            .authenticate(noise::Config::new(key)?)
-            .multiplex(yamux::Config::default())
-            .map(|(peer, mux), _| (peer, StreamMuxerBox::new(mux)));
-        let quic = quic::tokio::Transport::new(quic::Config::new(key))
-            .map(|(peer, mux), _| (peer, StreamMuxerBox::new(mux)));
-        Ok(tcp
-            .or_transport(quic)
-            .map(|out, _| out.into_inner())
-            .boxed())
-    };
-    match resolver(direct()?) {
+    match resolver(direct(key)?) {
         Ok(transport) => Ok(transport.boxed()),
         Err(error) => {
             log::warn!("System DNS unavailable ({error}), using IP-only transport");
-            direct()
+            direct(key)
         }
     }
 }
