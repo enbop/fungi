@@ -853,10 +853,10 @@ async fn ensure_relay_endpoint_carrier(
 
 pub fn get_default_relay_addrs() -> Vec<Multiaddr> {
     vec![
-        "/ip4/160.16.206.21/udp/30001/quic-v1/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
+        "/dns/relay.fungi.rs/udp/30001/quic-v1/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
             .parse()
             .unwrap(),
-        "/ip4/160.16.206.21/tcp/30001/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
+        "/dns/relay.fungi.rs/tcp/30001/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
             .parse()
             .unwrap(),
     ]
