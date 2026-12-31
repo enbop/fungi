@@ -1,10 +1,50 @@
-//! Shared bounds for historical direct addresses and in-memory dial selection.
+//! Shared address validation and bounds for caching and dial selection.
 
 use multiaddr::{Multiaddr, Protocol};
 use std::time::{Duration, SystemTime};
 
 pub const MAX_CACHED_ADDRESSES_PER_PEER: usize = 8;
 pub const DIRECT_ADDRESS_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+pub fn has_websocket(addr: &Multiaddr) -> bool {
+    addr.iter()
+        .any(|p| matches!(p, Protocol::Ws(_) | Protocol::Wss(_)))
+}
+
+/// Check the full relay multiaddr before saving it or selecting a WS transport.
+/// Other relay protocols retain their existing validation.
+pub fn validate_websocket_relay(addr: &Multiaddr) -> anyhow::Result<()> {
+    if !has_websocket(addr) {
+        return Ok(());
+    }
+    let mut parts = addr.iter();
+    match parts.next() {
+        Some(Protocol::Ip4(_)) => {}
+        Some(Protocol::Dns(h) | Protocol::Dns4(h) | Protocol::Dns6(h))
+            if !h.is_empty()
+                && h.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')) => {}
+        _ => anyhow::bail!("WebSocket relay requires an IPv4 address or DNS hostname"),
+    }
+    anyhow::ensure!(
+        matches!(parts.next(), Some(Protocol::Tcp(1..))),
+        "WebSocket relay requires a nonzero TCP port"
+    );
+    let root = match parts.next() {
+        Some(Protocol::Ws(path) | Protocol::Wss(path)) => path == "/",
+        Some(Protocol::Tls) => matches!(parts.next(), Some(Protocol::Ws(path)) if path == "/"),
+        _ => false,
+    };
+    anyhow::ensure!(
+        root,
+        "WebSocket relay requires root-path /ws, /wss or /tls/ws"
+    );
+    anyhow::ensure!(
+        matches!(parts.next(), Some(Protocol::P2p(_))) && parts.next().is_none(),
+        "WebSocket relay must end in /p2p/PEER_ID"
+    );
+    Ok(())
+}
 
 pub fn address_within_retention(observed_at: SystemTime, now: SystemTime) -> bool {
     // A clock adjustment must not discard otherwise usable addresses.

@@ -108,7 +108,10 @@ fn candidate_from_record(record: PeerAddressRecord, now: SystemTime) -> Option<D
     let kind = match record.transport_kind {
         AddressTransportKind::Tcp => DialCandidateKind::DirectTcp,
         AddressTransportKind::Udp => DialCandidateKind::DirectUdp,
-        AddressTransportKind::Relayed | AddressTransportKind::Other => return None,
+        AddressTransportKind::Ws
+        | AddressTransportKind::Wss
+        | AddressTransportKind::Relayed
+        | AddressTransportKind::Other => return None,
     };
 
     Some(DialCandidate {

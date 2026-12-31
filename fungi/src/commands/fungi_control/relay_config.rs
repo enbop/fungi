@@ -28,7 +28,17 @@ pub enum RelayCommands {
         #[arg(value_enum)]
         mode: RelayMode,
     },
-    /// Add a custom relay multiaddr. Candidates are grouped by relay peer and tried UDP/QUIC first, then TCP.
+    /// Add a custom relay multiaddr. Candidates are grouped by relay peer and tried in QUIC, TCP, WSS, WS order.
+    ///
+    /// For a secure WebSocket relay use /dns/relay.example/tcp/443/wss/p2p/PEER_ID.
+    /// Use IPv4 or a DNS name, a nonzero TCP port and the root path only.
+    /// Literal IPv6 and custom paths are unsupported. /tls/ws is equivalent to /wss.
+    /// Plain /ws has no TLS. Both require an explicit address and daemon restart.
+    /// With proxy variables set, the daemon requires an applicable HTTP CONNECT
+    /// proxy (HTTPS_PROXY for WSS, HTTP_PROXY for WS, or ALL_PROXY). A NO_PROXY
+    /// match or failed tunnel blocks the route. Set FUNGI_WSS_MODE=proxy to
+    /// require a proxy even when none is configured. Direct mode requires
+    /// proxy variables to be absent. Use /dns instead of /dns4 or /dns6 with CONNECT.
     Add { address: String },
     /// Remove a custom relay multiaddr
     Remove { address: String },
@@ -44,6 +54,10 @@ pub async fn execute_relay(args: CommonArgs, cmd: RelayCommands) {
     fungi_config::init(&args, false)
         .unwrap_or_else(|error| fatal(format!("Failed to initialize config: {error}")));
 
+    if let RelayCommands::Add { address } = &cmd {
+        fungi_config::validate_websocket_relay(&validate_multiaddr(address))
+            .unwrap_or_else(|error| fatal(error.to_string()));
+    }
     let mut client = get_rpc_client(&args).await;
 
     match cmd {
@@ -126,7 +140,6 @@ pub async fn execute_relay(args: CommonArgs, cmd: RelayCommands) {
             }
         }
         RelayCommands::Add { address } => {
-            validate_multiaddr(&address);
             if let Some(client) = client.as_mut() {
                 match client
                     .add_custom_relay_address(Request::new(RelayAddressRequest {
@@ -183,10 +196,10 @@ fn read_config(args: &CommonArgs) -> FungiConfig {
         .unwrap_or_else(|error| fatal(format!("Failed to read configuration: {error}")))
 }
 
-fn validate_multiaddr(address: &str) {
-    let _: libp2p::Multiaddr = address
+fn validate_multiaddr(address: &str) -> libp2p::Multiaddr {
+    address
         .parse()
-        .unwrap_or_else(|error| fatal(format!("Invalid relay address: {error}")));
+        .unwrap_or_else(|error| fatal(format!("Invalid relay address: {error}")))
 }
 
 fn print_update_message(message: &str, needs_restart: bool) {
@@ -255,6 +268,6 @@ fn print_local_relay_config(config: &FungiConfig) {
 
 fn print_relay_transport_policy_note() {
     println!(
-        "note: relay candidates are grouped by relay peer; each group tries UDP/QUIC first and falls back to TCP for reservation/circuit availability."
+        "note: relay candidates are grouped by relay peer; each group tries QUIC, TCP, then explicitly configured WSS and WS. Healthy reservations are retained."
     );
 }

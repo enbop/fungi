@@ -17,3 +17,11 @@ void = { workspace = true }
 async-result = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
+http = "1"
+hyper-util = { version = "0.1.23", features = ["client-proxy", "client-legacy", "tokio"] }
+rustls-native-certs = "0.8"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["rustls-tls-native-roots"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+webpki-roots = { workspace = true }
+rw-stream-sink = "0.4"
+tower-service = "0.3"

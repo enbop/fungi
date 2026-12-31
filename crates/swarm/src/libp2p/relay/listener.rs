@@ -24,7 +24,26 @@ impl RelayEndpoint {
             (Some(a), Some(b)) => a == b,
             _ => false,
         };
-        host_matches && actual.eq(expected.chain([Protocol::P2pCircuit, Protocol::P2p(local)]))
+        if !host_matches {
+            return false;
+        }
+        // /wss and /tls/ws are equivalent on the wire. Consume the exact
+        // TCP port and secure suffix on both sides, never a bare /ws.
+        if self.transport_kind() == Some(super::RelayTransportKind::Wss) {
+            fn secure<'a>(parts: &mut impl Iterator<Item = Protocol<'a>>) -> bool {
+                match parts.next() {
+                    Some(Protocol::Wss(path)) => path == "/",
+                    Some(Protocol::Tls) => {
+                        matches!(parts.next(), Some(Protocol::Ws(path)) if path == "/")
+                    }
+                    _ => false,
+                }
+            }
+            if actual.next() != expected.next() || !secure(&mut expected) || !secure(&mut actual) {
+                return false;
+            }
+        }
+        actual.eq(expected.chain([Protocol::P2pCircuit, Protocol::P2p(local)]))
     }
 
     pub(super) fn add_address(
@@ -224,6 +243,33 @@ mod tests {
             "dns4/other.test/udp/4001/quic-v1",
         ] {
             assert!(!dns.accepts(&advertised(wrong, relay), local));
+        }
+    }
+
+    #[test]
+    fn secure_listener_never_adopts_a_plain_or_different_relay() {
+        let relay = PeerId::random();
+        let local = PeerId::random();
+        let addr = |host: &str, suffix: &str, peer| -> Multiaddr {
+            format!("/dns/{host}/tcp/443{suffix}/p2p/{peer}")
+                .parse()
+                .unwrap()
+        };
+        let circuit = |host, suffix, peer| {
+            addr(host, suffix, peer)
+                .with(Protocol::P2pCircuit)
+                .with(Protocol::P2p(local))
+        };
+        for suffix in ["/wss", "/tls/ws"] {
+            let ep = RelayEndpoint::new(addr("relay.test", suffix, relay));
+            for secure in ["/wss", "/tls/ws"] {
+                assert!(ep.accepts(&circuit("relay.test", secure, relay), local));
+            }
+            for plain in ["", "/ws"] {
+                assert!(!ep.accepts(&circuit("relay.test", plain, relay), local));
+            }
+            assert!(!ep.accepts(&circuit("other.test", suffix, relay), local));
+            assert!(!ep.accepts(&circuit("relay.test", suffix, PeerId::random()), local));
         }
     }
 

@@ -354,6 +354,8 @@ impl FungiDaemon for FungiDaemonRpcImpl {
             .address
             .parse::<Multiaddr>()
             .map_err(|e| Status::invalid_argument(format!("Invalid relay address: {}", e)))?;
+        fungi_config::validate_websocket_relay(&address)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         self.inner
             .add_custom_relay_address(address)
             .map_err(|e| Status::internal(format!("Failed to add custom relay address: {}", e)))?;
