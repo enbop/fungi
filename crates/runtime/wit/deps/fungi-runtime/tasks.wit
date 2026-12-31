@@ -1,0 +1,32 @@
+package fungi:runtime@0.1.0;
+
+interface tasks {
+    /// Dropping the handle cancels a running task.
+    resource task {
+        /// Request cancellation. Use wait to observe the final status.
+        cancel: func();
+        /// May be called repeatedly. Completion leaves the output streams readable.
+        wait: async func() -> exit-status;
+    }
+
+    variant exit-status {
+        exited(u32),
+        cancelled,
+        failed,
+    }
+
+    enum spawn-error { invalid-path, not-found, permission-denied, invalid-executable, limit-reached }
+
+    record spawned {
+        child: task,
+        stdout: stream<u8>,
+        stderr: stream<u8>,
+    }
+
+    /// Start a child and return its handle and outputs as soon as it is scheduled.
+    /// Use an absolute path in a preopened directory. The child inherits
+    /// the parent's filesystem access. The host supplies path as argv[0].
+    /// Absent stdin starts at EOF. Read or drop both outputs so a child can exit.
+    spawn: async func(path: string, args: list<string>, stdin: option<stream<u8>>)
+        -> result<spawned, spawn-error>;
+}

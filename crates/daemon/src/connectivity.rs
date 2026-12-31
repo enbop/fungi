@@ -4,7 +4,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use fungi_config::{devices::DeviceInfo, direct_addresses::DirectAddressCache};
+use fungi_config::direct_addresses::DirectAddressCache;
 use fungi_swarm::{ConnectionDirection, PeerAddressSource, State, SwarmControl};
 use libp2p::Multiaddr;
 use parking_lot::Mutex;
@@ -51,24 +51,24 @@ impl Connectivity {
         &self.inner.mdns
     }
 
-    pub(crate) fn record_device_addresses(&self, device_info: &DeviceInfo) {
-        for address in &device_info.multiaddrs {
-            match address.parse::<Multiaddr>() {
-                Ok(multiaddr) => {
-                    self.inner.swarm.state().record_peer_address(
-                        device_info.peer_id,
-                        multiaddr,
-                        PeerAddressSource::DeviceConfig,
-                    );
-                }
-                Err(error) => log::debug!(
-                    "Ignoring invalid device multiaddr for peer {}: {} ({})",
-                    device_info.peer_id,
-                    address,
-                    error
-                ),
-            }
-        }
+    pub(crate) fn replace_device_addresses(&self, peer: libp2p::PeerId, addresses: &[String]) {
+        let addresses = addresses
+            .iter()
+            .filter_map(|address| {
+                address
+                    .parse::<Multiaddr>()
+                    .map_err(|error| {
+                        log::debug!(
+                            "Ignoring invalid device multiaddr for peer {peer}: {address} ({error})"
+                        )
+                    })
+                    .ok()
+            })
+            .collect();
+        self.inner
+            .swarm
+            .state()
+            .replace_device_config_addresses(peer, addresses);
     }
 
     pub(crate) fn spawn_direct_address_cache_manager(&self) -> JoinHandle<()> {

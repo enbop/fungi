@@ -4,11 +4,17 @@
 // does not become ready during the current reconciliation attempt, we fall back
 // to TCP for availability. A healthy TCP fallback is not interrupted just to
 // upgrade back to UDP; the next reconcile starts from UDP again.
+mod listener;
+#[cfg(test)]
+mod loopback;
+
+use self::listener::{PendingListener, RelayListener};
 use super::SwarmControl;
 use crate::State;
 use anyhow::{Result, bail};
 use libp2p::{
     Multiaddr, PeerId,
+    core::transport::ListenerId,
     multiaddr::Protocol,
     relay,
     swarm::{
@@ -32,16 +38,21 @@ const RELAY_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 const RELAY_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 
 struct TaskGuard {
-    flag: Arc<AtomicBool>,
+    group: RelayPeerGroup,
+    state: State,
 }
 
 impl TaskGuard {
-    fn try_acquire(flag: Arc<AtomicBool>) -> Option<Self> {
-        if flag
+    fn try_acquire(group: &RelayPeerGroup, state: &State) -> Option<Self> {
+        if group
+            .task_flag
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            Some(Self { flag })
+            Some(Self {
+                group: group.clone(),
+                state: state.clone(),
+            })
         } else {
             None
         }
@@ -50,7 +61,10 @@ impl TaskGuard {
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
+        for endpoint in self.group.endpoints() {
+            self.state.set_relay_task_running(endpoint.addr(), false);
+        }
+        self.group.task_flag.store(false, Ordering::SeqCst);
     }
 }
 
@@ -65,6 +79,7 @@ pub(super) struct RelayEndpoint {
     addr: Multiaddr,
     peer_id: Option<PeerId>,
     transport_kind: Option<RelayTransportKind>,
+    listener: Arc<parking_lot::Mutex<Option<RelayListener>>>,
 }
 
 impl RelayEndpoint {
@@ -72,6 +87,7 @@ impl RelayEndpoint {
         Self {
             peer_id: peer_id_from_addr(&addr),
             transport_kind: relay_transport_kind(&addr),
+            listener: Default::default(),
             addr,
         }
     }
@@ -82,14 +98,6 @@ impl RelayEndpoint {
 
     pub(super) fn peer_id(&self) -> Option<PeerId> {
         self.peer_id
-    }
-
-    fn listener_prefix(&self) -> Multiaddr {
-        self.addr.clone().with(Protocol::P2pCircuit)
-    }
-
-    pub(super) fn matches_listener(&self, listener_addr: &Multiaddr) -> bool {
-        multiaddr_starts_with(listener_addr, &self.listener_prefix())
     }
 
     pub(super) fn transport_kind(&self) -> Option<RelayTransportKind> {
@@ -125,10 +133,6 @@ impl RelayPeerGroup {
 
     pub(super) fn endpoints(&self) -> std::slice::Iter<'_, RelayEndpoint> {
         self.endpoints.iter()
-    }
-
-    fn task_flag(&self) -> Arc<AtomicBool> {
-        self.task_flag.clone()
     }
 
     fn contains_transport(&self, transport_kind: RelayTransportKind) -> bool {
@@ -291,21 +295,6 @@ pub(super) fn relay_transport_kind(addr: &Multiaddr) -> Option<RelayTransportKin
     None
 }
 
-pub(super) fn multiaddr_starts_with(addr: &Multiaddr, prefix: &Multiaddr) -> bool {
-    let mut addr_iter = addr.iter();
-    for prefix_protocol in prefix.iter() {
-        let Some(addr_protocol) = addr_iter.next() else {
-            return false;
-        };
-
-        if addr_protocol != prefix_protocol {
-            return false;
-        }
-    }
-
-    true
-}
-
 pub(super) fn is_circuit_addr(addr: &Multiaddr) -> bool {
     addr.iter()
         .any(|protocol| matches!(protocol, Protocol::P2pCircuit))
@@ -321,6 +310,18 @@ pub(super) fn handle_relay_behaviour_event(
             renewal,
             ..
         } => {
+            // The behaviour event carries only the relay peer. Never attribute it
+            // to another endpoint or let a late acceptance revive a cancelled listener.
+            let Some(carrier) = swarm_control.state().first_direct_connection(relay_peer_id) else {
+                return;
+            };
+            if !swarm_control
+                .relay_peers
+                .all_endpoints()
+                .any(|ep| ep.owns_carrier(carrier.connection_id))
+            {
+                return;
+            }
             swarm_control.state().record_relay_reservation_accepted(
                 relay_peer_id,
                 if renewal {
@@ -353,37 +354,12 @@ pub(super) async fn relay_management_loop(swarm_control: SwarmControl) {
         }
 
         for group in swarm_control.relay_peers.groups() {
-            let mut listener_states = Vec::new();
-            for relay_endpoint in group.endpoints() {
-                let listener_registered =
-                    match relay_listener_registered(&swarm_control, relay_endpoint).await {
-                        Ok(value) => value,
-                        Err(error) => {
-                            swarm_control.state().record_relay_management_error(
-                                relay_endpoint.addr(),
-                                error.to_string(),
-                            );
-                            log::warn!(
-                                "Failed to inspect relay listener state for {}: {}",
-                                relay_endpoint.addr(),
-                                error
-                            );
-                            false
-                        }
-                    };
-
-                swarm_control
-                    .state()
-                    .record_relay_listener_check(relay_endpoint.addr(), listener_registered);
-                listener_states.push((relay_endpoint.clone(), listener_registered));
-            }
-
             if swarm_control.state().relay_peer_ready(group.peer_id()) {
                 continue;
             }
 
-            for (relay_endpoint, listener_registered) in listener_states {
-                let action = if listener_registered {
+            for relay_endpoint in group.endpoints() {
+                let action = if relay_endpoint.has_listener() {
                     crate::RelayManagementAction::DirectConnectionMissingReconcile
                 } else {
                     crate::RelayManagementAction::ListenerMissingReconcile
@@ -401,9 +377,20 @@ pub(super) async fn relay_management_loop(swarm_control: SwarmControl) {
     }
 }
 
-pub(super) fn handle_new_listen_addr(swarm_control: &SwarmControl, new_addr: Multiaddr) {
+pub(super) fn handle_new_listen_addr(
+    swarm_control: &SwarmControl,
+    id: ListenerId,
+    new_addr: Multiaddr,
+) {
     if is_circuit_addr(&new_addr) {
-        record_matching_relay_listener_state(swarm_control, &new_addr, true);
+        for endpoint in swarm_control.relay_peers.all_endpoints() {
+            endpoint.add_address(
+                swarm_control.state(),
+                id,
+                &new_addr,
+                swarm_control.local_peer_id(),
+            );
+        }
         return;
     }
 
@@ -423,65 +410,48 @@ pub(super) fn handle_new_listen_addr(swarm_control: &SwarmControl, new_addr: Mul
     }
 }
 
-pub(super) fn handle_expired_listen_addr(swarm_control: &SwarmControl, expired_addr: Multiaddr) {
-    let matched_endpoints =
-        record_matching_relay_listener_state(swarm_control, &expired_addr, false);
-    for relay_endpoint in matched_endpoints {
-        trigger_relay_reconcile(
-            swarm_control,
-            &relay_endpoint,
-            crate::RelayManagementAction::ListenerMissingReconcile,
-            format!("relay listen addr expired: {expired_addr}"),
-        );
-    }
-}
-
-pub(super) fn handle_listener_closed(
+pub(super) fn handle_expired_listen_addr(
     swarm_control: &SwarmControl,
-    addresses: Vec<Multiaddr>,
-    reason: Result<(), std::io::Error>,
+    id: ListenerId,
+    expired_addr: Multiaddr,
 ) {
-    let reason_text = match reason {
-        Ok(()) => "listener closed".to_string(),
-        Err(error) => error.to_string(),
-    };
-
-    for address in addresses {
-        let matched_endpoints =
-            record_matching_relay_listener_state(swarm_control, &address, false);
-        for relay_endpoint in matched_endpoints {
-            swarm_control
-                .state()
-                .record_relay_management_error(relay_endpoint.addr(), reason_text.clone());
+    for endpoint in swarm_control.relay_peers.all_endpoints() {
+        if endpoint.expire_address(swarm_control.state(), id, &expired_addr) {
+            endpoint.cancel_listener(swarm_control, id);
             trigger_relay_reconcile(
                 swarm_control,
-                &relay_endpoint,
+                endpoint,
                 crate::RelayManagementAction::ListenerMissingReconcile,
-                format!("relay listener closed at {address}: {reason_text}"),
+                format!("relay listen addr expired: {expired_addr}"),
             );
         }
     }
 }
 
-fn record_matching_relay_listener_state(
+pub(super) fn handle_listener_closed(
     swarm_control: &SwarmControl,
-    listener_addr: &Multiaddr,
-    listener_registered: bool,
-) -> Vec<RelayEndpoint> {
-    let matched_endpoints = swarm_control
-        .relay_peers
-        .all_endpoints()
-        .filter(|relay_endpoint| relay_endpoint.matches_listener(listener_addr))
-        .cloned()
-        .collect::<Vec<_>>();
-
-    for relay_endpoint in &matched_endpoints {
-        swarm_control
-            .state()
-            .record_relay_listener_check(relay_endpoint.addr(), listener_registered);
+    id: ListenerId,
+    reason: Result<(), std::io::Error>,
+) {
+    // A failed listen attempt may close before it ever reports an address.
+    for endpoint in swarm_control.relay_peers.all_endpoints() {
+        if endpoint.forget_listener(swarm_control.state(), id) {
+            let reason = reason
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "listener closed".into());
+            swarm_control
+                .state()
+                .record_relay_management_error(endpoint.addr(), reason.clone());
+            trigger_relay_reconcile(
+                swarm_control,
+                endpoint,
+                crate::RelayManagementAction::ListenerMissingReconcile,
+                format!("relay listener {id} closed: {reason}"),
+            );
+            break;
+        }
     }
-
-    matched_endpoints
 }
 
 fn trigger_relay_reconcile(
@@ -516,7 +486,7 @@ fn trigger_relay_reconcile(
 }
 
 fn spawn_relay_reconcile_task(swarm_control: &SwarmControl, group: &RelayPeerGroup) {
-    let Some(_guard) = TaskGuard::try_acquire(group.task_flag()) else {
+    let Some(guard) = TaskGuard::try_acquire(group, swarm_control.state()) else {
         return;
     };
 
@@ -534,21 +504,24 @@ fn spawn_relay_reconcile_task(swarm_control: &SwarmControl, group: &RelayPeerGro
     let group_cl = group.clone();
 
     tokio::spawn(async move {
-        let _guard = _guard;
-
         let mut attempt = 1u32;
         loop {
             match ensure_relay_peer_reservation(&swarm_control_cl, &group_cl).await {
                 Ok(ready_endpoint) => {
-                    for relay_endpoint in group_cl.endpoints() {
-                        swarm_control_cl
-                            .state()
-                            .set_relay_task_running(relay_endpoint.addr(), false);
-                    }
                     swarm_control_cl.state().record_relay_management_action(
                         ready_endpoint.addr(),
                         crate::RelayManagementAction::ReconcileTaskSucceeded,
                     );
+                    // A close between readiness and guard release could not start
+                    // another reconciliation. Check again after releasing the flag.
+                    drop(guard);
+                    if !swarm_control_cl
+                        .state()
+                        .relay_peer_ready(group_cl.peer_id())
+                    {
+                        spawn_relay_reconcile_task(&swarm_control_cl, &group_cl);
+                        return;
+                    }
                     log::info!(
                         "Successfully connected to relay {} via {} on attempt {attempt}",
                         group_cl.peer_id(),
@@ -594,20 +567,6 @@ pub(super) fn relay_retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(delay_ms).min(RELAY_RETRY_MAX_DELAY)
 }
 
-async fn relay_listener_registered(
-    swarm_control: &SwarmControl,
-    relay_endpoint: &RelayEndpoint,
-) -> Result<bool> {
-    let relay_endpoint = relay_endpoint.clone();
-    swarm_control
-        .invoke_swarm(move |swarm| {
-            swarm
-                .listeners()
-                .any(|listener_addr| relay_endpoint.matches_listener(listener_addr))
-        })
-        .await
-}
-
 pub(super) fn record_relay_connection_established(
     swarm_control: &SwarmControl,
     peer_id: PeerId,
@@ -623,7 +582,11 @@ pub(super) fn record_relay_connection_established(
             continue;
         };
 
-        if relay_peer_id == peer_id && relay_endpoint.matches_transport(remote_addr) {
+        if relay_peer_id == peer_id && relay_endpoint.addr() == remote_addr {
+            // libp2p reserves over the first direct connection, not a later duplicate.
+            if swarm_control.state().relay_endpoint_active(remote_addr) {
+                return;
+            }
             swarm_control.state().record_relay_connection_established(
                 peer_id,
                 connection_id,
@@ -657,13 +620,28 @@ pub(super) fn record_relay_connection_closed(
             continue;
         };
 
-        if relay_peer_id == peer_id && relay_endpoint.matches_transport(remote_addr) {
+        if relay_peer_id == peer_id && relay_endpoint.addr() == remote_addr {
             let closed_active_connection = swarm_control.state().record_relay_connection_closed(
                 peer_id,
                 connection_id,
                 remote_addr,
             );
             if closed_active_connection {
+                relay_endpoint.cancel_carrier_listener(swarm_control, connection_id);
+                if let Some(next) = swarm_control
+                    .state()
+                    .get_connections_by_peer_id(&peer_id)
+                    .into_iter()
+                    .find(|record| {
+                        record.connection_id != connection_id && record.multiaddr() == remote_addr
+                    })
+                {
+                    swarm_control.state().record_relay_connection_established(
+                        peer_id,
+                        next.connection_id,
+                        remote_addr,
+                    );
+                }
                 log::warn!(
                     "Relay carrier connection closed peer={} transport={} connection_id={} addr={} cause={}",
                     peer_id,
@@ -706,6 +684,21 @@ async fn ensure_relay_peer_reservation(
         return Ok(active_endpoint);
     }
 
+    // libp2p-relay reserves on the first direct connection. Dialling another
+    // one cannot displace it. Leave unrelated streams intact and let normal
+    // reconciliation retry after the blocking connection closes.
+    if let Some(first) = swarm_control
+        .state()
+        .first_direct_connection(group.peer_id())
+        && (!matches!(first.direction, crate::ConnectionDirection::Outbound)
+            || !group.endpoints().any(|ep| ep.addr() == first.multiaddr()))
+    {
+        bail!(
+            "Relay reservation deferred until direct connection {} closes: first connection is not a configured outbound carrier",
+            first.connection_id
+        );
+    }
+
     let mut last_error = None;
     for endpoint in group.endpoints() {
         match try_relay_endpoint_reservation(swarm_control, endpoint).await {
@@ -745,20 +738,18 @@ async fn try_relay_endpoint_reservation(
     close_other_relay_connections_for_peer(swarm_control, relay_peer, relay_endpoint.addr()).await;
     ensure_relay_endpoint_carrier(swarm_control, relay_peer, relay_addr.clone()).await?;
 
-    if relay_listener_registered(swarm_control, relay_endpoint).await? {
-        swarm_control
-            .state()
-            .record_relay_listener_check(relay_endpoint.addr(), true);
-        wait_relay_endpoint_ready(swarm_control, relay_endpoint).await?;
-        return Ok(());
+    let pending = PendingListener::start(swarm_control, relay_endpoint).await?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if pending.ready()? {
+            pending.commit();
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("Timed out waiting for relay endpoint to become ready: {relay_addr}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-
-    println!("Listening on relay address: {relay_addr:?}");
-    swarm_control
-        .invoke_swarm(move |swarm| swarm.listen_on(relay_addr.with(Protocol::P2pCircuit)))
-        .await??;
-
-    wait_relay_endpoint_ready(swarm_control, relay_endpoint).await
 }
 
 async fn close_other_relay_connections_for_peer(
@@ -860,41 +851,12 @@ async fn ensure_relay_endpoint_carrier(
     }
 }
 
-async fn wait_relay_endpoint_ready(
-    swarm_control: &SwarmControl,
-    relay_endpoint: &RelayEndpoint,
-) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let listener_registered = relay_listener_registered(swarm_control, relay_endpoint).await?;
-        swarm_control
-            .state()
-            .record_relay_listener_check(relay_endpoint.addr(), listener_registered);
-
-        if swarm_control
-            .state()
-            .relay_endpoint_ready(relay_endpoint.addr())
-        {
-            return Ok(());
-        }
-
-        if Instant::now() >= deadline {
-            bail!(
-                "Timed out waiting for relay endpoint to become ready: {}",
-                relay_endpoint.addr()
-            );
-        }
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 pub fn get_default_relay_addrs() -> Vec<Multiaddr> {
     vec![
-        "/ip4/160.16.206.21/udp/30001/quic-v1/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
+        "/dns/relay.fungi.rs/udp/30001/quic-v1/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
             .parse()
             .unwrap(),
-        "/ip4/160.16.206.21/tcp/30001/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
+        "/dns/relay.fungi.rs/tcp/30001/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
             .parse()
             .unwrap(),
     ]

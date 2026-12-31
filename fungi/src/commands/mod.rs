@@ -3,6 +3,8 @@ pub mod fungi_daemon;
 pub mod fungi_init;
 pub mod fungi_migrate;
 pub mod fungi_relay;
+#[cfg(feature = "wasi")]
+pub mod fungi_run;
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -113,8 +115,8 @@ pub enum Commands {
         verbose: bool,
     },
     #[cfg(feature = "wasi")]
-    /// [WASI runtime] Run a WebAssembly module (re-exported wasmtime command)
-    Run(wasmtime_cli::commands::RunCommand),
+    /// [WASI runtime] Run a WebAssembly module or component
+    Run(fungi_run::RunArgs),
     /// Invoke a service by name
     #[command(external_subcommand)]
     Dynamic(Vec<String>),
