@@ -99,6 +99,7 @@ libp2p = { version = "0.56", features = [
     "macros",
     "noise",
     "mdns",
+    "dns",
     "ping",
     "tcp",
     "quic",

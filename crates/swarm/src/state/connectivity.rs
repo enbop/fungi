@@ -1,6 +1,6 @@
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol, swarm::ConnectionId};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, SystemTime},
 };
 
@@ -236,6 +236,9 @@ pub struct ConnectivityState {
     external_address_candidates: HashMap<Multiaddr, ExternalAddressCandidateRecord>,
     relay_endpoint_statuses: HashMap<Multiaddr, RelayEndpointStatusRecord>,
     peer_address_records: HashMap<(PeerId, Multiaddr), PeerAddressRecord>,
+    // Live DNS grants and their dial records share one lifetime. Discovery
+    // and cache restoration must never populate this map.
+    configured_dns: HashMap<(PeerId, Multiaddr), PeerAddressRecord>,
     peer_address_revision: u64,
 }
 
@@ -317,14 +320,13 @@ impl ConnectivityState {
 
         for status in self.relay_endpoint_statuses.values_mut() {
             if status.relay_peer_id == Some(relay_peer_id) {
-                let Some(direct_connection) = direct_connections
-                    .iter()
-                    .find(|snapshot| snapshot.transport_kind == status.transport_kind)
-                else {
+                if !direct_connections.iter().any(|snapshot| {
+                    snapshot.transport_kind == status.transport_kind
+                        && Some(snapshot.connection_id) == status.current_direct_connection_id
+                }) {
                     continue;
-                };
+                }
 
-                status.current_direct_connection_id = Some(direct_connection.connection_id);
                 status.last_reservation_accepted_at = Some(now);
                 match change {
                     RelayManagementAction::ReservationEstablished => {
@@ -346,16 +348,11 @@ impl ConnectivityState {
         connection_id: ConnectionId,
         remote_addr: &Multiaddr,
     ) {
-        let remote_transport = address_transport_kind(remote_addr);
-        let now = SystemTime::now();
-
-        for status in self.relay_endpoint_statuses.values_mut() {
-            if status.relay_peer_id == Some(relay_peer_id)
-                && status.transport_kind == remote_transport
-            {
-                status.current_direct_connection_id = Some(connection_id);
-                status.last_direct_connection_established_at = Some(now);
-            }
+        if let Some(status) = self.relay_endpoint_statuses.get_mut(remote_addr)
+            && status.relay_peer_id == Some(relay_peer_id)
+        {
+            status.current_direct_connection_id = Some(connection_id);
+            status.last_direct_connection_established_at = Some(SystemTime::now());
         }
     }
 
@@ -365,23 +362,16 @@ impl ConnectivityState {
         connection_id: ConnectionId,
         remote_addr: &Multiaddr,
     ) -> bool {
-        let remote_transport = address_transport_kind(remote_addr);
-        let now = SystemTime::now();
-        let mut closed_active_connection = false;
-
-        for status in self.relay_endpoint_statuses.values_mut() {
-            if status.relay_peer_id == Some(relay_peer_id)
-                && status.transport_kind == remote_transport
-                && status.current_direct_connection_id == Some(connection_id)
-            {
-                status.current_direct_connection_id = None;
-                closed_active_connection = true;
-                status.last_direct_connection_closed_at = Some(now);
-                status.last_management_action = Some(RelayManagementAction::DirectConnectionClosed);
-            }
+        if let Some(status) = self.relay_endpoint_statuses.get_mut(remote_addr)
+            && status.relay_peer_id == Some(relay_peer_id)
+            && status.current_direct_connection_id == Some(connection_id)
+        {
+            status.current_direct_connection_id = None;
+            status.last_direct_connection_closed_at = Some(SystemTime::now());
+            status.last_management_action = Some(RelayManagementAction::DirectConnectionClosed);
+            return true;
         }
-
-        closed_active_connection
+        false
     }
 
     pub fn relay_endpoint_active(&self, relay_addr: &Multiaddr) -> bool {
@@ -441,6 +431,36 @@ impl ConnectivityState {
         statuses
     }
 
+    pub(crate) fn is_configured_dns(&self, peer: PeerId, address: Multiaddr) -> bool {
+        self.configured_dns.contains_key(&(peer, address))
+    }
+
+    pub(crate) fn replace_device_config_addresses(
+        &mut self,
+        peer: PeerId,
+        addresses: Vec<Multiaddr>,
+    ) {
+        let source = PeerAddressSource::DeviceConfig;
+        let current: Vec<_> = addresses
+            .iter()
+            .filter_map(|addr| normalize_peer_address_for_source(addr, peer, source))
+            .collect();
+        // Keep input order when updating observation times used for dial priority.
+        let retained: HashSet<_> = current.iter().collect();
+        for records in [&mut self.peer_address_records, &mut self.configured_dns] {
+            let before = records.len();
+            records.retain(|(id, addr), record| {
+                *id != peer || record.source != source || retained.contains(addr)
+            });
+            if records.len() != before {
+                self.peer_address_revision += 1;
+            }
+        }
+        for addr in current {
+            self.record_normalized_address(peer, addr, source);
+        }
+    }
+
     pub fn record_peer_address(
         &mut self,
         peer_id: PeerId,
@@ -451,22 +471,37 @@ impl ConnectivityState {
             return PeerAddressObservation::Ignored;
         };
 
+        self.record_normalized_address(peer_id, normalized, source)
+    }
+
+    fn record_normalized_address(
+        &mut self,
+        peer_id: PeerId,
+        normalized: Multiaddr,
+        source: PeerAddressSource,
+    ) -> PeerAddressObservation {
+        let records = if has_dns(&normalized) {
+            &mut self.configured_dns
+        } else {
+            &mut self.peer_address_records
+        };
         let now = SystemTime::now();
         let key = (peer_id, normalized.clone());
         let transport_kind = address_transport_kind(&normalized);
 
-        match self.peer_address_records.get_mut(&key) {
+        match records.get_mut(&key) {
             Some(record) => {
                 record.last_observed_at = now;
                 record.expired_at = None;
                 record.observation_count += 1;
-                if !record.source.is_user_managed() {
+                // A manual grant is independent of subsequent directory changes.
+                if source == PeerAddressSource::Manual || !record.source.is_user_managed() {
                     record.source = source;
                 }
                 PeerAddressObservation::Refreshed
             }
             None => {
-                self.peer_address_records.insert(
+                records.insert(
                     key,
                     PeerAddressRecord {
                         peer_id,
@@ -498,6 +533,9 @@ impl ConnectivityState {
             return PeerAddressObservation::Ignored;
         };
 
+        if has_dns(&normalized) {
+            return PeerAddressObservation::Ignored;
+        }
         let first_observed_at = first_observed_at.min(last_observed_at);
         let observation_count = observation_count.max(1);
         let key = (peer_id, normalized.clone());
@@ -564,13 +602,19 @@ impl ConnectivityState {
     pub fn peer_addresses(&self, peer_id: &PeerId) -> Vec<PeerAddressRecord> {
         self.peer_address_records
             .values()
+            .chain(self.configured_dns.values())
             .filter(|record| &record.peer_id == peer_id)
             .cloned()
             .collect()
     }
 
     pub fn list_peer_addresses(&self) -> Vec<PeerAddressRecord> {
-        let mut records: Vec<_> = self.peer_address_records.values().cloned().collect();
+        let mut records: Vec<_> = self
+            .peer_address_records
+            .values()
+            .chain(self.configured_dns.values())
+            .cloned()
+            .collect();
         records.sort_by(|left, right| {
             left.peer_id
                 .to_string()
@@ -656,6 +700,15 @@ fn freshness_windows(transport_kind: AddressTransportKind) -> (Duration, Duratio
     }
 }
 
+pub(crate) fn has_dns(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| {
+        matches!(
+            p,
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_)
+        )
+    })
+}
+
 fn normalize_peer_address(address: &Multiaddr, peer_id: PeerId) -> Option<Multiaddr> {
     normalize_peer_address_with_options(address, peer_id, false)
 }
@@ -665,20 +718,13 @@ fn normalize_peer_address_for_source(
     peer_id: PeerId,
     source: PeerAddressSource,
 ) -> Option<Multiaddr> {
-    normalize_peer_address_with_options(address, peer_id, source_allows_local_address(source))
-}
-
-fn source_allows_local_address(source: PeerAddressSource) -> bool {
-    matches!(
-        source,
-        PeerAddressSource::DeviceConfig | PeerAddressSource::Manual
-    )
+    normalize_peer_address_with_options(address, peer_id, source.is_user_managed())
 }
 
 fn normalize_peer_address_with_options(
     address: &Multiaddr,
     peer_id: PeerId,
-    allow_local: bool,
+    user_managed: bool,
 ) -> Option<Multiaddr> {
     let mut normalized = Multiaddr::empty();
     let mut protocols = address.iter().peekable();
@@ -687,40 +733,25 @@ fn normalize_peer_address_with_options(
     while let Some(protocol) = protocols.next() {
         match protocol {
             Protocol::Ip4(ip) => {
-                if ip.is_unspecified() || (!allow_local && ip.is_loopback()) {
+                if ip.is_unspecified() || (!user_managed && ip.is_loopback()) {
                     return None;
                 }
                 normalized.push(Protocol::Ip4(ip));
             }
             Protocol::Ip6(ip) => {
-                if ip.is_unspecified() || (!allow_local && ip.is_loopback()) {
+                if ip.is_unspecified() || (!user_managed && ip.is_loopback()) {
                     return None;
                 }
                 normalized.push(Protocol::Ip6(ip));
             }
-            Protocol::Dns(name) => {
-                if !allow_local && is_local_hostname(&name) {
-                    return None;
-                }
-                normalized.push(Protocol::Dns(name));
-            }
-            Protocol::Dns4(name) => {
-                if !allow_local && is_local_hostname(&name) {
-                    return None;
-                }
-                normalized.push(Protocol::Dns4(name));
-            }
-            Protocol::Dns6(name) => {
-                if !allow_local && is_local_hostname(&name) {
-                    return None;
-                }
-                normalized.push(Protocol::Dns6(name));
-            }
-            Protocol::Dnsaddr(name) => {
-                if !allow_local && is_local_hostname(&name) {
-                    return None;
-                }
-                normalized.push(Protocol::Dnsaddr(name));
+            // Learned names may resolve to loopback or change between dials.
+            dns @ (Protocol::Dns(_)
+            | Protocol::Dns4(_)
+            | Protocol::Dns6(_)
+            | Protocol::Dnsaddr(_))
+                if user_managed =>
+            {
+                normalized.push(dns)
             }
             Protocol::Tcp(port) => {
                 if port == 0 {
@@ -758,10 +789,6 @@ fn normalize_peer_address_with_options(
     }
 
     Some(normalized)
-}
-
-fn is_local_hostname(name: &str) -> bool {
-    name.eq_ignore_ascii_case("localhost")
 }
 
 #[cfg(test)]
@@ -938,6 +965,24 @@ mod tests {
     }
 
     #[test]
+    fn replacing_device_addresses_keeps_unrelated_ip_candidates() {
+        let peer = PeerId::random();
+        let other = PeerId::random();
+        let mut state = ConnectivityState::default();
+        let ip: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let learned: Multiaddr = "/ip4/192.0.2.1/udp/4001/quic-v1".parse().unwrap();
+        state.record_peer_address(peer, learned.clone(), PeerAddressSource::Mdns);
+        for id in [peer, other] {
+            state.replace_device_config_addresses(id, vec![ip.clone()]);
+        }
+        assert_eq!(state.peer_addresses(&peer).len(), 2);
+        state.replace_device_config_addresses(peer, vec![]);
+        assert_eq!(state.peer_addresses(&peer).len(), 1);
+        assert_eq!(state.peer_addresses(&peer)[0].address, learned);
+        assert_eq!(state.peer_addresses(&other)[0].address, ip);
+    }
+
+    #[test]
     fn configured_address_survives_discovery_refresh_and_expiry() {
         let peer = PeerId::random();
         let address: Multiaddr = "/ip4/192.168.1.7/tcp/4001".parse().unwrap();
@@ -1073,6 +1118,7 @@ mod tests {
         state.register_relay_endpoint(udp_addr.clone());
 
         let udp_connection_id = ConnectionId::new_unchecked(9);
+        state.record_relay_connection_established(relay_peer_id, udp_connection_id, &udp_addr);
         let direct_connections = vec![RelayDirectConnectionSnapshot {
             transport_kind: AddressTransportKind::Udp,
             connection_id: udp_connection_id,

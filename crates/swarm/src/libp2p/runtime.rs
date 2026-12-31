@@ -21,7 +21,7 @@ use libp2p::{
     identity::Keypair,
     mdns, noise, ping as libp2p_ping,
     swarm::{DialError, SwarmEvent},
-    tcp, yamux,
+    yamux,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -43,14 +43,10 @@ impl FungiSwarm {
             mdns::tokio::Behaviour::new(mdns::Config::default(), keypair.public().to_peer_id())?;
         let relay_peers = RelayPeers::new(relay_addresses);
 
+        let direct = super::dns::ConfiguredDns::new(&keypair, state.clone(), relay_peers.clone())?;
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_tcp(
-                tcp::Config::default(),
-                noise::Config::new,
-                yamux::Config::default,
-            )?
-            .with_quic()
+            .with_other_transport(|_| direct)?
             .with_relay_client(noise::Config::new, yamux::Config::default)?
             .with_behaviour(|keypair, relay| {
                 FungiBehaviours::new(keypair, relay, mdns, state.clone())
@@ -131,19 +127,25 @@ async fn handle_swarm_event(
             break;
         };
         match event {
-            SwarmEvent::NewListenAddr { address, .. } => {
+            SwarmEvent::NewListenAddr {
+                listener_id,
+                address,
+            } => {
                 println!("[Swarm event] NewListenAddr {address:?}");
-                handle_new_listen_addr(&swarm_control, address);
+                handle_new_listen_addr(&swarm_control, listener_id, address);
             }
-            SwarmEvent::ExpiredListenAddr { address, .. } => {
-                handle_expired_listen_addr(&swarm_control, address);
+            SwarmEvent::ExpiredListenAddr {
+                listener_id,
+                address,
+            } => {
+                handle_expired_listen_addr(&swarm_control, listener_id, address);
             }
             SwarmEvent::ListenerClosed {
-                listener_id: _,
-                addresses,
+                listener_id,
                 reason,
+                ..
             } => {
-                handle_listener_closed(&swarm_control, addresses, reason);
+                handle_listener_closed(&swarm_control, listener_id, reason);
             }
             SwarmEvent::Behaviour(FungiBehavioursEvent::Mdns(event)) => {
                 handle_mdns_behaviour_event(&swarm_control, event);

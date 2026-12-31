@@ -1,5 +1,6 @@
 mod control;
 mod dial_plan;
+mod dns;
 mod governance;
 mod relay;
 mod runtime;
