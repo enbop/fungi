@@ -866,6 +866,9 @@ pub fn get_default_relay_addrs() -> Vec<Multiaddr> {
         "/dns/relay.fungi.rs/tcp/30001/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
             .parse()
             .unwrap(),
+        "/dns/wss.fungi.rs/tcp/443/wss/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
+            .parse()
+            .unwrap(),
     ]
 }
 
