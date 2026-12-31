@@ -16,6 +16,7 @@ use libp2p::{
     futures::{
         SinkExt, StreamExt,
         future::{BoxFuture, ready},
+        stream::FuturesUnordered,
     },
     identity::Keypair,
     multiaddr::Protocol,
@@ -26,6 +27,7 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -151,6 +153,31 @@ impl Route {
     }
 }
 
+// Serial connects let one stalled address exhaust the whole carrier deadline.
+// Stagger only TCP, in resolver order. Bound the number of sockets and drop
+// all outstanding attempts before starting TLS/Noise on the winning stream.
+async fn connect_direct(
+    attempts: impl Iterator<Item = impl Future<Output = io::Result<TcpStream>>>,
+) -> io::Result<TcpStream> {
+    let mut attempts = attempts.take(16).peekable();
+    let mut pending = FuturesUnordered::new();
+    let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no matching DNS address");
+    loop {
+        if let Some(attempt) = attempts.next() {
+            pending.push(attempt);
+        }
+        tokio::select! {
+            biased;
+            result = pending.next() => match result {
+                Some(Ok(stream)) => return Ok(stream),
+                Some(Err(error)) => last = error,
+                None => return Err(last),
+            },
+            _ = tokio::time::sleep(Duration::from_millis(250)), if attempts.peek().is_some() => {}
+        }
+    }
+}
+
 struct Connector {
     secure: bool,
     route: Route,
@@ -201,11 +228,11 @@ impl Transport for Connector {
         let url = format!("{scheme}://{host}:{port}/");
         match &self.route {
             Route::Direct => Ok(Box::pin(async move {
-                let addresses = tokio::net::lookup_host((host.as_str(), port))
+                let attempts = tokio::net::lookup_host((host.as_str(), port))
                     .await?
                     .filter(|a| family.is_none_or(|v4| a.is_ipv4() == v4))
-                    .collect::<Vec<_>>();
-                Ok((TcpStream::connect(addresses.as_slice()).await?, url))
+                    .map(TcpStream::connect);
+                Ok((connect_direct(attempts).await?, url))
             })),
             // CONNECT delegates DNS to the proxy and cannot enforce DNS4/DNS6.
             Route::Proxy(matcher) if family.is_none() => {
@@ -238,7 +265,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
-        time::{Duration, timeout},
+        time::timeout,
     };
 
     fn opts() -> DialOpts {
@@ -246,6 +273,51 @@ mod tests {
             role: Endpoint::Dialer,
             port_use: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn direct_connect_advances_past_stalls_and_drops_losers() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let attempts = (0..4).map(|n| {
+            let tx = tx.clone();
+            async move {
+                tx.send(n).unwrap();
+                match n {
+                    0 | 1 => std::future::pending().await,
+                    2 => TcpStream::connect(addr).await,
+                    _ => panic!("unnecessary connection"),
+                }
+            }
+        });
+        let stream = timeout(Duration::from_secs(5), connect_direct(attempts)).await??;
+        assert_eq!(stream.peer_addr()?, addr);
+        drop(tx);
+        assert_eq!(rx.try_recv()?, 0);
+        assert_eq!(rx.try_recv()?, 1);
+        assert_eq!(rx.try_recv()?, 2);
+        assert!(rx.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_connect_bounds_attempts_and_reports_errors() {
+        let mut started = 0;
+        let attempts = (0..20).map(|_| {
+            started += 1;
+            std::future::ready(Err(io::Error::from(io::ErrorKind::ConnectionRefused)))
+        });
+        assert_eq!(
+            connect_direct(attempts).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert_eq!(started, 16);
+        let empty = std::iter::empty::<std::future::Ready<io::Result<TcpStream>>>();
+        assert_eq!(
+            connect_direct(empty).await.unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
     }
 
     #[test]
