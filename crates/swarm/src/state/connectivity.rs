@@ -8,6 +8,8 @@ use std::{
 pub enum AddressTransportKind {
     Tcp,
     Udp,
+    Ws,
+    Wss,
     Relayed,
     Other,
 }
@@ -17,6 +19,8 @@ impl AddressTransportKind {
         match self {
             AddressTransportKind::Tcp => "tcp",
             AddressTransportKind::Udp => "udp",
+            AddressTransportKind::Ws => "ws",
+            AddressTransportKind::Wss => "wss",
             AddressTransportKind::Relayed => "relayed",
             AddressTransportKind::Other => "other",
         }
@@ -669,6 +673,15 @@ pub fn address_transport_kind(addr: &Multiaddr) -> AddressTransportKind {
         return AddressTransportKind::Relayed;
     }
 
+    let mut tls = false;
+    for protocol in addr.iter() {
+        match protocol {
+            Protocol::Wss(_) => return AddressTransportKind::Wss,
+            Protocol::Ws(_) if tls => return AddressTransportKind::Wss,
+            Protocol::Ws(_) => return AddressTransportKind::Ws,
+            _ => tls = matches!(protocol, Protocol::Tls),
+        }
+    }
     for protocol in addr.iter() {
         match protocol {
             Protocol::Tcp(_) => return AddressTransportKind::Tcp,
@@ -694,7 +707,9 @@ fn relay_peer_id(addr: &Multiaddr) -> Option<PeerId> {
 fn freshness_windows(transport_kind: AddressTransportKind) -> (Duration, Duration) {
     match transport_kind {
         AddressTransportKind::Udp => (Duration::from_secs(90), Duration::from_secs(300)),
-        AddressTransportKind::Tcp => (Duration::from_secs(300), Duration::from_secs(900)),
+        AddressTransportKind::Ws | AddressTransportKind::Wss | AddressTransportKind::Tcp => {
+            (Duration::from_secs(300), Duration::from_secs(900))
+        }
         AddressTransportKind::Relayed => (Duration::from_secs(600), Duration::from_secs(1800)),
         AddressTransportKind::Other => (Duration::from_secs(300), Duration::from_secs(900)),
     }

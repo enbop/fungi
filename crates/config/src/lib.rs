@@ -25,6 +25,7 @@ pub use daemon_lock::{DaemonInstanceLock, daemon_lock_path};
 pub use fungi_config_migrate::{
     DetectedVersion as FungiDirDetectedVersion, MigrationReport, migrate_if_needed,
 };
+pub use fungi_util::address_policy::validate_websocket_relay;
 pub use init::init;
 pub use rpc_endpoint::{PublishedDaemonEndpoint, daemon_endpoint_path, read_daemon_endpoint};
 
@@ -204,6 +205,7 @@ impl FungiConfig {
     }
 
     pub fn add_custom_relay_address(&self, address: Multiaddr) -> Result<Self> {
+        validate_websocket_relay(&address)?;
         self.update_and_save(|config| {
             if !config.network.custom_relay_addresses.contains(&address) {
                 config.network.custom_relay_addresses.push(address);
@@ -323,6 +325,30 @@ mod tests {
 
         let content = std::fs::read_to_string(&config.config_file).unwrap();
         assert!(!content.contains(&address.to_string()));
+    }
+
+    #[test]
+    fn invalid_websocket_relays_are_not_persisted() {
+        let (config, _temp_dir) = create_temp_config();
+        let before = std::fs::read(&config.config_file).unwrap();
+        let peer = libp2p_identity::PeerId::random();
+        for prefix in [
+            "/ip6/::1/tcp/443/wss",
+            "/dns/relay.test/tcp/443/x-parity-wss/%2Fpath",
+            "/ip4/127.0.0.1/tcp/0/ws",
+            "/dns/relay.test/udp/443/ws",
+        ] {
+            let addr = format!("{prefix}/p2p/{peer}").parse().unwrap();
+            let err = config.add_custom_relay_address(addr).unwrap_err();
+            assert!(err.to_string().contains("WebSocket relay"));
+        }
+        assert_eq!(std::fs::read(&config.config_file).unwrap(), before);
+        for suffix in ["ws", "wss", "tls/ws"] {
+            let addr = format!("/dns/relay.test/tcp/443/{suffix}/p2p/{peer}")
+                .parse()
+                .unwrap();
+            config.add_custom_relay_address(addr).unwrap();
+        }
     }
 
     #[test]

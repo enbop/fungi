@@ -1,9 +1,5 @@
-// Relay management policy for fungi:
-//
-// Relay reservation is UDP-first within each relay peer. If the UDP candidate
-// does not become ready during the current reconciliation attempt, we fall back
-// to TCP for availability. A healthy TCP fallback is not interrupted just to
-// upgrade back to UDP; the next reconcile starts from UDP again.
+// Reconcile each relay peer in QUIC, TCP, WSS, WS order. Keep a healthy
+// reservation even if a higher-priority transport becomes available.
 mod listener;
 #[cfg(test)]
 mod loopback;
@@ -32,6 +28,7 @@ use std::{
 };
 use tokio::time::Instant;
 
+pub(super) const CARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_RETRY_FAST_ATTEMPTS: u32 = 4;
 const RELAY_RETRY_BASE_DELAY_MS: u64 = 500;
 const RELAY_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
@@ -72,6 +69,8 @@ impl Drop for TaskGuard {
 pub(super) enum RelayTransportKind {
     Tcp,
     Udp,
+    Wss,
+    Ws,
 }
 
 #[derive(Clone)]
@@ -184,18 +183,14 @@ impl RelayPeers {
         let groups = peer_order
             .iter()
             .filter_map(|peer_id| {
-                let endpoints = endpoints_by_peer.remove(peer_id)?;
-                let mut udp_endpoints = endpoints
-                    .iter()
-                    .filter(|endpoint| endpoint.transport_kind() == Some(RelayTransportKind::Udp))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                udp_endpoints.extend(
-                    endpoints.into_iter().filter(|endpoint| {
-                        endpoint.transport_kind() == Some(RelayTransportKind::Tcp)
-                    }),
-                );
-                let endpoints = udp_endpoints;
+                let mut endpoints = endpoints_by_peer.remove(peer_id)?;
+                endpoints.sort_by_key(|ep| match ep.transport_kind() {
+                    Some(RelayTransportKind::Udp) => 0,
+                    Some(RelayTransportKind::Tcp) => 1,
+                    Some(RelayTransportKind::Wss) => 2,
+                    Some(RelayTransportKind::Ws) => 3,
+                    None => 4,
+                });
                 Some(RelayPeerGroup::new(*peer_id, endpoints))
             })
             .collect::<Vec<_>>();
@@ -284,6 +279,9 @@ fn push_relay_addr_once(
 }
 
 pub(super) fn relay_transport_kind(addr: &Multiaddr) -> Option<RelayTransportKind> {
+    if super::websocket::has_websocket(addr) {
+        return super::websocket::kind(addr);
+    }
     for protocol in addr.iter() {
         match protocol {
             Protocol::Tcp(_) => return Some(RelayTransportKind::Tcp),
@@ -346,6 +344,15 @@ pub(super) fn handle_relay_behaviour_event(
 }
 
 pub(super) async fn relay_management_loop(swarm_control: SwarmControl) {
+    // WebSockets are outbound only. No local WS listener will trigger reconciliation.
+    for group in swarm_control.relay_peers.groups() {
+        if group.contains_transport(RelayTransportKind::Ws)
+            || group.contains_transport(RelayTransportKind::Wss)
+        {
+            spawn_relay_reconcile_task(&swarm_control, group);
+        }
+    }
+
     loop {
         tokio::time::sleep(RELAY_HEALTH_CHECK_INTERVAL).await;
 
@@ -837,7 +844,7 @@ async fn ensure_relay_endpoint_carrier(
         Err(error) => bail!("Failed to dial relay {relay_peer} via {relay_addr}: {error}"),
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + CARRIER_TIMEOUT;
     loop {
         if swarm_control.state().relay_endpoint_active(&relay_addr) {
             return Ok(());
@@ -893,6 +900,8 @@ fn peer_id_from_addr(addr: &Multiaddr) -> Option<PeerId> {
 
 fn transport_name(kind: Option<RelayTransportKind>) -> &'static str {
     match kind {
+        Some(RelayTransportKind::Ws) => "ws",
+        Some(RelayTransportKind::Wss) => "wss",
         Some(RelayTransportKind::Tcp) => "tcp",
         Some(RelayTransportKind::Udp) => "udp",
         None => "unknown",

@@ -581,7 +581,10 @@ impl State {
             .find(|conn| {
                 matches!(
                     crate::address_transport_kind(conn.multiaddr()),
-                    AddressTransportKind::Tcp | AddressTransportKind::Udp
+                    AddressTransportKind::Tcp
+                        | AddressTransportKind::Udp
+                        | AddressTransportKind::Ws
+                        | AddressTransportKind::Wss
                 )
             })
     }

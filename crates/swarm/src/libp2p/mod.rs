@@ -7,6 +7,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 mod types;
+mod websocket;
 
 use crate::behaviours::FungiBehaviours;
 use libp2p::Swarm;

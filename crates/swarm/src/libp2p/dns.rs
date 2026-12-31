@@ -3,7 +3,10 @@
 #[cfg(any(target_os = "android", test))]
 mod android;
 
-use super::relay::RelayPeers;
+use super::{
+    relay::{CARRIER_TIMEOUT, RelayPeers, RelayTransportKind},
+    websocket,
+};
 use crate::State;
 #[cfg(any(not(target_os = "android"), test))]
 use libp2p::dns;
@@ -24,10 +27,12 @@ use std::{
     task::{Context, Poll},
 };
 
-type Direct = Boxed<(PeerId, StreamMuxerBox)>;
+pub(super) type Direct = Boxed<(PeerId, StreamMuxerBox)>;
 
 pub(super) struct ConfiguredDns {
     inner: Direct,
+    ws: Option<Direct>,
+    wss: Option<Direct>,
     state: State,
     relays: RelayPeers,
 }
@@ -38,7 +43,16 @@ impl ConfiguredDns {
         let inner = android::wrap(direct(key)?);
         #[cfg(not(target_os = "android"))]
         let inner = with_dns(key, dns::tokio::Transport::system)?;
+        let transport = |kind| {
+            relays
+                .all_endpoints()
+                .any(|ep| ep.transport_kind() == Some(kind))
+                .then(|| websocket::client(key, kind == RelayTransportKind::Wss))
+                .transpose()
+        };
         Ok(Self {
+            ws: transport(RelayTransportKind::Ws)?,
+            wss: transport(RelayTransportKind::Wss)?,
             inner,
             state,
             relays,
@@ -96,6 +110,27 @@ impl Transport for ConfiguredDns {
         addr: Multiaddr,
         opts: DialOpts,
     ) -> Result<Self::Dial, TransportError<Self::Error>> {
+        // Keep the original hostname for CONNECT, SNI and HTTP Host. Behaviours
+        // cannot add native fallbacks to an explicitly configured WS relay.
+        let ws_peer = matches!(addr.iter().last(), Some(Protocol::P2p(peer))
+            if self.relays.all_endpoints().any(|ep| ep.peer_id() == Some(peer)
+                && websocket::has_websocket(ep.addr())));
+        if ws_peer || websocket::has_websocket(&addr) {
+            let endpoint = self.relays.all_endpoints().find(|ep| ep.addr() == &addr);
+            let transport = match endpoint.and_then(|ep| ep.transport_kind()) {
+                Some(RelayTransportKind::Ws) => self.ws.as_mut(),
+                Some(RelayTransportKind::Wss) => self.wss.as_mut(),
+                Some(RelayTransportKind::Tcp | RelayTransportKind::Udp) => Some(&mut self.inner),
+                None => None,
+            };
+            let dial = transport.ok_or_else(websocket::denied)?.dial(addr, opts)?;
+            // A stalled handshake otherwise outlives the reservation manager's
+            // deadline and NotDialing prevents the next endpoint from dialing.
+            let deadline = tokio::time::Instant::now() + CARRIER_TIMEOUT;
+            return Ok(Box::pin(async move {
+                tokio::time::timeout_at(deadline, dial).await?
+            }));
+        }
         if crate::state::has_dns(&addr) && !self.configured(&addr) {
             return Err(TransportError::Other(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -147,10 +182,62 @@ mod tests {
             ))
         })?;
         Ok(ConfiguredDns {
+            ws: None,
+            wss: None,
             inner,
             state: state.clone(),
             relays: RelayPeers::new(vec![]),
         })
+    }
+
+    #[tokio::test]
+    async fn websocket_relays_require_an_exact_configured_route() -> anyhow::Result<()> {
+        let key = Keypair::generate_ed25519();
+        let peer = PeerId::random();
+        let wss: Multiaddr = format!("/dns/relay.test/tcp/443/wss/p2p/{peer}").parse()?;
+        let tcp: Multiaddr = format!("/ip4/127.0.0.1/tcp/443/p2p/{peer}").parse()?;
+        let make =
+            |addresses| ConfiguredDns::new(&key, State::default(), RelayPeers::new(addresses));
+        let mut only = make(vec![wss.clone()])?;
+        assert!(only.dial(wss.clone(), options()).is_ok());
+        for other in [
+            tcp.clone(),
+            format!("/dns/relay.test/tcp/443/ws/p2p/{peer}").parse()?,
+            format!("/dns/other.test/tcp/443/wss/p2p/{peer}").parse()?,
+            format!("/ip4/127.0.0.1/udp/443/quic-v1/p2p/{peer}").parse()?,
+            format!("/dns/relay.test/tcp/443/wss/p2p/{}", PeerId::random()).parse()?,
+        ] {
+            assert!(
+                matches!(only.dial(other, options()), Err(TransportError::Other(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+            );
+        }
+        let mut mixed = make(vec![tcp.clone(), wss.clone()])?;
+        assert!(mixed.dial(tcp.clone(), options()).is_ok());
+        // Relay configuration changes take effect on restart.
+        let mut removed = make(vec![tcp])?;
+        assert!(removed.dial(wss, options()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_native_handshake_releases_websocket_fallback() -> anyhow::Result<()> {
+        let peer = PeerId::random();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        let tcp: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}").parse()?;
+        let ws = format!("/ip4/127.0.0.1/tcp/{port}/ws/p2p/{peer}").parse()?;
+        let mut transport = ConfiguredDns::new(
+            &Keypair::generate_ed25519(),
+            State::default(),
+            RelayPeers::new(vec![tcp.clone(), ws]),
+        )?;
+        // The TCP listener never replies to Noise. A dial that outlives the
+        // carrier budget prevents a second dial to this peer.
+        let dial = transport.dial(tcp, options())?;
+        let result =
+            tokio::time::timeout(CARRIER_TIMEOUT + std::time::Duration::from_secs(1), dial).await?;
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        Ok(())
     }
 
     #[tokio::test]

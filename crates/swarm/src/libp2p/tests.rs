@@ -195,6 +195,32 @@ fn relay_circuit_addresses_choose_active_endpoint_by_group_order() {
 }
 
 #[test]
+fn websocket_fallback_keeps_the_ready_endpoint_first() {
+    let peer = PeerId::random();
+    let target = PeerId::random();
+    let [quic, tcp, wss, ws] =
+        ["udp/443/quic-v1", "tcp/443", "tcp/443/wss", "tcp/443/ws"].map(|p| {
+            format!("/dns/relay.test/{p}/p2p/{peer}")
+                .parse::<Multiaddr>()
+                .unwrap()
+        });
+    let relays = RelayPeers::new(vec![ws.clone(), wss.clone(), tcp.clone(), quic.clone()]);
+    let state = State::default();
+    relays.register_with_state(&state);
+    let order = || relays.circuit_addresses_for_target(target, &state);
+    let circuit = |addr| super::relay::peer_addr_with_relay(target, addr);
+    assert_eq!(
+        order(),
+        [quic.clone(), tcp.clone(), wss.clone(), ws.clone()].map(circuit)
+    );
+    state.record_relay_connection_established(peer, ConnectionId::new_unchecked(1), &wss);
+    state.record_relay_listener_check(&wss, true);
+    assert!(!state.relay_endpoint_ready(&tcp));
+    assert!(!state.relay_endpoint_ready(&ws));
+    assert_eq!(order(), [wss, quic, tcp, ws].map(circuit));
+}
+
+#[test]
 fn relay_retry_delay_switches_from_fast_backoff_to_persistent_cap() {
     assert_eq!(relay_retry_delay(1), Duration::from_millis(500));
     assert_eq!(relay_retry_delay(2), Duration::from_secs(1));
