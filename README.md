@@ -59,6 +59,7 @@ brew install fungi
 ```
 
 - Or download from [GitHub Releases](https://github.com/enbop/fungi/releases/latest) (Windows/Linux/macOS/Android binaries available)
+- Or [run a Fungi node with Docker Compose](docker/README.md) (Linux containers on amd64 or arm64)
 - Or see the [install and build guide](https://fungi.rs/docs/install)
 
 ## Documentation

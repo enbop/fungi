@@ -1,0 +1,16 @@
+name: fungi
+services:
+  fungi:
+    build:
+      context: .
+      args:
+        FUNGI_VERSION: v0.8.1
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - data:/home/nonroot
+
+volumes:
+  data:
