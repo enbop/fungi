@@ -70,6 +70,21 @@ async fn nonzero_exit() {
     assert!(matches!(status, ExitStatus::Exited(7)));
 }
 
+async fn trap() {
+    let task = spawn(CHILD.into(), vec!["--trap".into()], None)
+        .await
+        .unwrap();
+    let (_, _, status) = join3(
+        task.stdout.collect(),
+        task.stderr.collect(),
+        task.child.wait(),
+    )
+    .await;
+    assert!(matches!(status, ExitStatus::Failed));
+    task.child.cancel();
+    assert!(matches!(task.child.wait().await, ExitStatus::Failed));
+}
+
 async fn cancellation() {
     for cancel in [true, false] {
         let (mut writer, reader) = wit_stream::new();
@@ -116,6 +131,7 @@ fn main() {
         filesystem().await;
         streams().await;
         nonzero_exit().await;
+        trap().await;
         cancellation().await;
         println!("task contract passed");
     });

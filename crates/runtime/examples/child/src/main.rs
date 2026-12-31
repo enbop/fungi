@@ -10,6 +10,10 @@ fn main() -> io::Result<()> {
             print!("{text}");
             return Ok(());
         }
+        #[cfg(target_arch = "wasm32")]
+        if arg == "--trap" {
+            core::arch::wasm32::unreachable();
+        }
         if arg == "--fail" {
             eprintln!("child error");
             std::process::exit(7);
