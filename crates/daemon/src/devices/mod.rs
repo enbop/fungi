@@ -96,12 +96,17 @@ impl Devices {
     }
 
     pub fn add_or_update(&self, device_info: DeviceInfo) -> Result<()> {
-        {
-            let mut config = self.inner.config.lock();
-            let updated = config.add_or_update_device(device_info.clone())?;
-            *config = updated;
-        }
-        self.record_addresses(&device_info);
+        // Serialize the in-memory grant update with the directory write so
+        // concurrent edits cannot publish a stale address set after removal.
+        let mut config = self.inner.config.lock();
+        let peer = device_info.peer_id;
+        *config = config.add_or_update_device(device_info)?;
+        let current = config
+            .get_device_info(&peer)
+            .map_or(&[][..], |device| device.multiaddrs.as_slice());
+        self.inner
+            .connectivity
+            .replace_device_addresses(peer, current);
         Ok(())
     }
 
@@ -113,8 +118,10 @@ impl Devices {
 
         {
             let mut config = self.inner.config.lock();
-            let updated = config.remove_device(&peer_id)?;
-            *config = updated;
+            *config = config.remove_device(&peer_id)?;
+            self.inner
+                .connectivity
+                .replace_device_addresses(peer_id, &[]);
         }
 
         let _ = self.inner.services.remove_snapshot(peer_id)?;
@@ -124,10 +131,6 @@ impl Devices {
     /// Low-level protocol handle for focused integration tests.
     pub fn node_capabilities(&self) -> &NodeCapabilitiesControl {
         &self.inner.node_capabilities
-    }
-
-    fn record_addresses(&self, device_info: &DeviceInfo) {
-        self.inner.connectivity.record_device_addresses(device_info);
     }
 }
 
@@ -248,5 +251,66 @@ mod tests {
                 .iter()
                 .any(|device| device.peer_id == server_id)
         );
+    }
+
+    #[tokio::test]
+    async fn device_dns_follows_successful_directory_changes() -> Result<()> {
+        let client = TestDaemon::spawn().await?;
+        let peer = PeerId::random();
+        let mut info = DeviceInfo::new_unknown(peer);
+        info.name = Some("workstation".into());
+        let a = "/dns4/a.test/tcp/4001";
+        let b = "/dns4/b.test/tcp/4001";
+        let addresses = || {
+            client
+                .swarm_control()
+                .state()
+                .peer_addresses(&peer)
+                .into_iter()
+                .map(|record| record.address.to_string())
+                .collect::<Vec<_>>()
+        };
+        info.multiaddrs = vec![a.into()];
+        client.daemon().devices_add_or_update(info.clone())?;
+        assert_eq!(addresses(), [a]);
+        info.multiaddrs = vec![b.into()];
+        let mut invalid = info.clone();
+        invalid.name = None;
+        assert!(client.daemon().devices_add_or_update(invalid).is_err());
+        assert_eq!(addresses(), [a]);
+        client.daemon().devices_add_or_update(info)?;
+        assert_eq!(addresses(), [b]);
+        client.daemon().devices_remove(peer).await?;
+        assert!(addresses().is_empty());
+        assert!(matches!(
+            client.swarm_control().connect(peer).await,
+            Err(fungi_swarm::ConnectError::NoDialAddresses { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn configured_device_dns_connects_to_the_expected_peer() -> Result<()> {
+        use libp2p::multiaddr::Protocol;
+        let (client, server) = spawn_connected_pair().await?;
+        let peer = server.peer_id();
+        let mut address = server
+            .tcp_multiaddr()
+            .replace(0, |_| Some(Protocol::Dns4("localhost".into())))
+            .unwrap();
+        // Supply the address without /p2p so the swarm must add the expected peer.
+        assert_eq!(address.pop(), Some(Protocol::P2p(peer)));
+        let mut info = DeviceInfo::new_unknown(peer);
+        info.name = Some("workstation".into());
+        info.multiaddrs = vec![address.to_string()];
+        client.daemon().devices_add_or_update(info)?;
+        let connections = client.swarm_control().connect(peer).await?;
+        let expected = address.with(Protocol::P2p(peer));
+        assert!(
+            connections
+                .iter()
+                .any(|c| c.peer_id == peer && c.multiaddr() == &expected)
+        );
+        Ok(())
     }
 }

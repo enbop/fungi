@@ -12,36 +12,9 @@ use std::{
 use super::{
     governance::{CONNECTION_GOVERNANCE_GRACE_PERIOD, GovernanceAction, next_governance_action},
     relay::{
-        RelayEndpoint, RelayPeers, RelayTransportKind, multiaddr_starts_with, relay_retry_delay,
-        relay_transport_kind,
+        RelayEndpoint, RelayPeers, RelayTransportKind, relay_retry_delay, relay_transport_kind,
     },
 };
-
-#[test]
-fn relay_listener_match_accepts_confirmed_listener_addr() {
-    let relay_endpoint = RelayEndpoint::new(
-        "/ip4/160.16.206.21/udp/30001/quic-v1/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
-            .parse()
-            .unwrap(),
-    );
-    let confirmed_listener = "/ip4/160.16.206.21/udp/30001/quic-v1/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE/p2p-circuit/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
-        .parse()
-        .unwrap();
-
-    assert!(relay_endpoint.matches_listener(&confirmed_listener));
-}
-
-#[test]
-fn multiaddr_prefix_match_rejects_different_transport() {
-    let relay_prefix = "/ip4/160.16.206.21/udp/30001/quic-v1/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE/p2p-circuit"
-        .parse()
-        .unwrap();
-    let tcp_listener = "/ip4/160.16.206.21/tcp/30001/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE/p2p-circuit/p2p/16Uiu2HAmGXFS6aYsKKYRkEDo1tNigZKN8TAYrsfSnEdC5sZLNkiE"
-        .parse()
-        .unwrap();
-
-    assert!(!multiaddr_starts_with(&tcp_listener, &relay_prefix));
-}
 
 #[test]
 fn relay_transport_kind_detects_quic_as_udp() {

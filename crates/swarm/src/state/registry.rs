@@ -208,10 +208,16 @@ impl State {
         relay_peer_id: PeerId,
         change: crate::RelayManagementAction,
     ) {
-        let direct_connections = self.current_direct_relay_connections(relay_peer_id);
+        let Some(carrier) = self.first_direct_connection(relay_peer_id) else {
+            return;
+        };
+        let snapshot = RelayDirectConnectionSnapshot {
+            transport_kind: crate::address_transport_kind(carrier.multiaddr()),
+            connection_id: carrier.connection_id,
+        };
         self.connectivity_state
             .lock()
-            .record_relay_reservation_accepted(relay_peer_id, change, &direct_connections);
+            .record_relay_reservation_accepted(relay_peer_id, change, &[snapshot]);
     }
 
     pub fn record_relay_connection_closed(
@@ -290,6 +296,19 @@ impl State {
         self.connectivity_state
             .lock()
             .list_relay_endpoint_statuses()
+    }
+
+    /// Publish one device's full configuration atomically to the dial plan and transport.
+    pub fn replace_device_config_addresses(&self, peer: PeerId, addresses: Vec<Multiaddr>) {
+        self.connectivity_state
+            .lock()
+            .replace_device_config_addresses(peer, addresses);
+    }
+
+    pub(crate) fn is_configured_dns(&self, peer: PeerId, address: Multiaddr) -> bool {
+        self.connectivity_state
+            .lock()
+            .is_configured_dns(peer, address)
     }
 
     pub fn record_peer_address(
@@ -553,35 +572,18 @@ impl State {
         self.connections.lock().connection_len_for_peer(peer_id)
     }
 
-    fn current_direct_relay_connections(
-        &self,
-        peer_id: PeerId,
-    ) -> Vec<RelayDirectConnectionSnapshot> {
-        let mut direct_connections = Vec::new();
-
-        for connection in self.get_connections_by_peer_id(&peer_id) {
-            if !matches!(connection.direction, ConnectionDirection::Outbound) {
-                continue;
-            }
-
-            let transport_kind = crate::address_transport_kind(connection.multiaddr());
-            if matches!(
-                transport_kind,
-                AddressTransportKind::Tcp | AddressTransportKind::Udp
-            ) && !direct_connections
-                .iter()
-                .any(|snapshot: &RelayDirectConnectionSnapshot| {
-                    snapshot.transport_kind == transport_kind
-                })
-            {
-                direct_connections.push(RelayDirectConnectionSnapshot {
-                    transport_kind,
-                    connection_id: connection.connection_id,
-                });
-            }
-        }
-
-        direct_connections
+    // libp2p-relay reserves over the first direct connection in establishment
+    // order. A relayed inbound connection can have just /p2p/<src> as its
+    // send-back address; it has no direct TCP or UDP transport of its own.
+    pub(crate) fn first_direct_connection(&self, peer_id: PeerId) -> Option<ConnectionRecord> {
+        self.get_connections_by_peer_id(&peer_id)
+            .into_iter()
+            .find(|conn| {
+                matches!(
+                    crate::address_transport_kind(conn.multiaddr()),
+                    AddressTransportKind::Tcp | AddressTransportKind::Udp
+                )
+            })
     }
 }
 
