@@ -14,8 +14,10 @@ Use `docker compose logs fungi` to check for startup errors.
 
 The build checks the Linux amd64 or arm64 archive against the release's SHA-256
 file. The node runs as a non-root user with a read-only root filesystem.
-Compose publishes no ports. Fungi uses its normal peer discovery and community
-relays. Its management API stays on container loopback.
+Compose publishes no ports. The management API stays on container loopback.
+Devices outside Docker's bridge network may need a reachable relay if mDNS or
+direct connections fail. The default release (v0.8.1) uses QUIC and TCP for
+relays and lacks the WSS fallback available on master.
 
 A fresh node trusts no devices and runs no services. Before granting a device
 access, review `docker compose exec fungi fungi security show`. Trusted devices
@@ -32,8 +34,9 @@ docker compose exec fungi fungi service apply files --recipe webdav --start --dr
 ```
 
 WebDAV can read and write the entire Fungi workspace and has no application
-authentication. Keep it on container loopback. Only start the service if you
-accept the workspace access and network permissions shown in the preview.
+authentication. Its WASI process inherits the container's network access,
+including TCP and DNS. Keep the listener on container loopback. Only start
+the service if you accept these permissions.
 
 ```sh
 docker compose exec fungi fungi service apply files --recipe webdav --start

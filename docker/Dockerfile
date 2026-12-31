@@ -1,17 +1,24 @@
 # syntax=docker/dockerfile:1
 
-FROM --platform=$BUILDPLATFORM busybox:1.37 AS unpack
+FROM --platform=$BUILDPLATFORM curlimages/curl:8.18.0 AS unpack
 ARG FUNGI_VERSION
 ARG TARGETARCH
-# Match the Linux archive names on GitHub Releases.
-ENV ARCH=${TARGETARCH/amd64/x86_64}
-ENV ARCHIVE=fungi-linux-${ARCH/arm64/aarch64}.tar.gz
-ENV URL=https://github.com/enbop/fungi/releases/download/${FUNGI_VERSION}/${ARCHIVE}
-ADD ${URL} ${URL}.sha256 /
-RUN sha256sum -c "${ARCHIVE}.sha256" && tar -xzf "${ARCHIVE}" fungi
+WORKDIR /tmp
+RUN set -eu; \
+    case "$TARGETARCH" in \
+        amd64) arch=x86_64 ;; \
+        arm64) arch=aarch64 ;; \
+        *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    archive="fungi-linux-${arch}.tar.gz"; \
+    url="https://github.com/enbop/fungi/releases/download/${FUNGI_VERSION}/${archive}"; \
+    curl --proto '=https' -fsSL "$url" -o "$archive"; \
+    curl --proto '=https' -fsSL "$url.sha256" -o "$archive.sha256"; \
+    sha256sum -c "$archive.sha256"; \
+    tar -xzf "$archive" fungi
 
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=unpack /fungi /usr/local/bin/fungi
+COPY --from=unpack /tmp/fungi /usr/local/bin/fungi
 ENV HOME=/home/nonroot
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/fungi"]
