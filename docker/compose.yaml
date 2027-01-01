@@ -1,10 +1,11 @@
 name: fungi
 services:
   fungi:
-    build:
-      context: .
-      args:
-        FUNGI_VERSION: v0.8.1
+    image: ghcr.io/enbop/fungi:v0.8.1
+    restart: unless-stopped
+    environment:
+      FUNGI_LOG_STDIO: "1"
+      FUNGI_LOG_LEVEL: "warn,fungi::commands::fungi_daemon=info"
     read_only: true
     cap_drop: [ALL]
     security_opt:

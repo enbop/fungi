@@ -1,0 +1,17 @@
+name: fungi-nightly
+services:
+  nightly:
+    image: ghcr.io/enbop/fungi:nightly
+    restart: unless-stopped
+    environment:
+      FUNGI_LOG_STDIO: "1"
+      FUNGI_LOG_LEVEL: "warn,fungi::commands::fungi_daemon=info"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - nightly-data:/home/nonroot
+
+volumes:
+  nightly-data:

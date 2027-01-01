@@ -1,0 +1,8 @@
+services:
+  fungi:
+    volumes:
+      - type: bind
+        source: ./Fungi/workspace
+        target: /home/nonroot/Fungi/workspace
+        bind:
+          create_host_path: false
