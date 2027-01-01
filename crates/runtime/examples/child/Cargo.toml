@@ -1,4 +1,5 @@
 [package]
+license = "Apache-2.0"
 name = "task-example-child"
 version = "0.1.0"
 edition = "2024"
