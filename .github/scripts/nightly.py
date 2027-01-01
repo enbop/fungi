@@ -171,7 +171,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def manifest(folder, platform, attempt):
+def manifest(folder, platform, attempt, channel="nightly", **metadata):
     archive = f"fungi-{platform}.tar.gz"
     names = {archive}
     if platform != "android-aarch64":
@@ -179,13 +179,13 @@ def manifest(folder, platform, attempt):
     if platform == "linux-x86_64":
         names.add(PROTO.name)
     return dict(repo=REPO, repo_id=REPO_ID, run_id=RUN, attempt=attempt, sha=SHA,
-                target=platform, channel="nightly", version=VERSION,
+                target=platform, channel=channel, version=VERSION, **metadata,
                 files={name: digest(folder / name) for name in names})
 
 
-def package():
+def package(channel="nightly", **metadata):
     platform = os.environ["PLATFORM"]
-    require(platform in PLATFORMS and os.environ["FUNGI_DIST_CHANNEL"] == "nightly", "Bad target")
+    require(platform in PLATFORMS and os.environ["FUNGI_DIST_CHANNEL"] == channel, "Bad target")
     folder = TEMP / "package"
     folder.mkdir()
     archive = folder / f"fungi-{platform}.tar.gz"
@@ -196,7 +196,7 @@ def package():
         (folder / (archive.name + ".sha256")).write_bytes(f"{digest(archive)}  {archive.name}\n".encode())
     if platform == "linux-x86_64":
         shutil.copyfile(PROTO, folder / PROTO.name)
-    (folder / "manifest.json").write_text(json.dumps(manifest(folder, platform, ATTEMPT)))
+    (folder / "manifest.json").write_text(json.dumps(manifest(folder, platform, ATTEMPT, channel, **metadata)))
 
 
 def check_executable(platform, binary):
@@ -221,21 +221,26 @@ def check_executable(platform, binary):
     require(valid, f"Wrong executable format or architecture for {platform}")
 
 
-def check_build_marker(binary):
-    marker = f"\0fungi-build-v1:{VERSION}:nightly:{SHA[:12]}\0".encode()
-    require(marker in binary, "Unexpected build marker")
+def check_build_marker(binary, channel="nightly"):
+    marker = f"\0fungi-build-v1:{VERSION}:{channel}:{SHA[:12]}\0".encode()
+    require(marker in binary and (channel == "nightly" or binary.count(b"\0fungi-build-v1:") == 1),
+            "Unexpected build marker")
 
 
 def verify():
-    root = TEMP / "downloads"
     names = json.loads((TEMP / "selection.json").read_text())
+    return verify_packages(names, "nightly")
+
+
+def verify_packages(names, channel, **metadata):
+    root = TEMP / "downloads"
     require({p.name for p in root.iterdir()} == names.keys(), "Unexpected download set")
     assets = {}
     for name, (platform, attempt) in names.items():
         folder = root / name
         require(not folder.is_symlink() and all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0
                                                 for p in folder.iterdir()), f"Invalid files in {name}")
-        expected = manifest(folder, platform, attempt)
+        expected = manifest(folder, platform, attempt, channel, **metadata)
         require(json.loads((folder / "manifest.json").read_text()) == expected
                 and {p.name for p in folder.iterdir()} == set(expected["files"]) | {"manifest.json"},
                 f"Manifest mismatch for {name}")
@@ -251,11 +256,11 @@ def verify():
                     and 0 < member.size < 200_000_000, "Unexpected archive member")
             binary = tar.extractfile(member).read()
             check_executable(platform, binary)
-            check_build_marker(binary)
+            check_build_marker(binary, channel)
             require(tar.next() is None, "Unexpected extra archive member")
         for filename, checksum in expected["files"].items():
             assets[filename] = (str(folder / filename), (folder / filename).stat().st_size, "sha256:" + checksum)
-    require(len(assets) == 12, "Incomplete nightly")
+    require(len(assets) == 12, "Incomplete release")
     return assets
 
 
