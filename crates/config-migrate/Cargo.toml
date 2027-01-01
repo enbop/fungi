@@ -1,4 +1,5 @@
 [package]
+license.workspace = true
 name = "fungi-config-migrate"
 version.workspace = true
 edition.workspace = true

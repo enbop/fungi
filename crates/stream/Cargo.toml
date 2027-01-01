@@ -1,4 +1,5 @@
 [package]
+license.workspace = true
 name = "fungi-stream"
 version.workspace = true
 edition.workspace = true
