@@ -1,5 +1,5 @@
 use super::ensure_relay_peer_reservation;
-use crate::{FungiSwarm, State};
+use crate::{FungiSwarm, RelayStartup, State};
 use anyhow::Result;
 use libp2p::{
     SwarmBuilder, futures::StreamExt, identity::Keypair, multiaddr::Protocol, noise, relay,
@@ -10,6 +10,8 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug)]
 enum Case {
     Ip,
+    NoDirectListeners,
+    OtherListener,
     DnsToIp,
     DnsToDns,
     DnsToBoth,
@@ -50,7 +52,11 @@ async fn reserve(transport: &str, case: Case) -> Result<()> {
         .unwrap();
     let ip_endpoint = ip.clone().with(Protocol::P2p(peer));
     let expected = match case {
-        Case::Ip | Case::Unowned | Case::Fallback => ip_endpoint.clone(),
+        Case::Ip
+        | Case::Unowned
+        | Case::Fallback
+        | Case::NoDirectListeners
+        | Case::OtherListener => ip_endpoint.clone(),
         _ => dns.clone().with(Protocol::P2p(peer)),
     };
     let mut addresses = vec![expected.clone()];
@@ -81,12 +87,27 @@ async fn reserve(transport: &str, case: Case) -> Result<()> {
     }
 
     let state = State::new(Default::default());
-    let (control, client) = FungiSwarm::start_swarm(
+    let (control, client) = FungiSwarm::try_start_swarm(
         Keypair::generate_ed25519(),
         state.clone(),
         addresses,
         Duration::from_secs(30),
-        |_| {},
+        |swarm, _| {
+            if matches!(case, Case::OtherListener) {
+                let (local, startup) = if transport == "tcp/0" {
+                    ("udp/0/quic-v1", RelayStartup::MissingTcp)
+                } else {
+                    ("tcp/0", RelayStartup::MissingQuic)
+                };
+                swarm.listen_on(format!("/ip4/127.0.0.1/{local}").parse()?)?;
+                return Ok(startup);
+            }
+            Ok(if matches!(case, Case::NoDirectListeners) {
+                RelayStartup::Immediate
+            } else {
+                RelayStartup::OnListenAddress
+            })
+        },
     )
     .await?;
     let group = control.relay_peers.group_for_peer(peer).unwrap();
@@ -102,6 +123,30 @@ async fn reserve(transport: &str, case: Case) -> Result<()> {
     let endpoint = group.endpoints().next().unwrap();
     let attempt = || ensure_relay_peer_reservation(&control, &group);
     match case {
+        Case::NoDirectListeners | Case::OtherListener => {
+            // No matching listener event or manual reservation attempt.
+            grants.recv().await.unwrap();
+            while !state.relay_endpoint_ready(&expected) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let direct = control
+                .invoke_swarm(|s| {
+                    s.listeners()
+                        .filter(|addr| !super::is_circuit_addr(addr))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .await?;
+            if matches!(case, Case::OtherListener) {
+                assert_eq!(direct.len(), 1);
+                assert_ne!(
+                    super::relay_transport_kind(&direct[0]),
+                    endpoint.transport_kind()
+                );
+            } else {
+                assert!(direct.is_empty());
+            }
+        }
         Case::Alias => {
             control.invoke_swarm(move |s| s.dial(ip_endpoint)).await??;
             while state.connection_len_for_peer(&peer) == 0 {
@@ -300,4 +345,34 @@ async fn defers_for_unconfigured_first_connection_without_disconnecting_it() -> 
 #[tokio::test]
 async fn falls_back_from_dns_to_ip_for_same_peer() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(15), reserve("tcp/0", Case::Fallback)).await?
+}
+
+#[tokio::test]
+async fn native_relays_start_without_direct_listeners() -> Result<()> {
+    for transport in ["tcp/0", "udp/0/quic-v1"] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            reserve(transport, Case::NoDirectListeners),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_relay_starts_with_only_a_quic_listener() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        reserve("tcp/0", Case::OtherListener),
+    )
+    .await?
+}
+
+#[tokio::test]
+async fn quic_relay_starts_with_only_a_tcp_listener() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        reserve("udp/0/quic-v1", Case::OtherListener),
+    )
+    .await?
 }

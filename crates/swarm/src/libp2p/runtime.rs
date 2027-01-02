@@ -41,6 +41,14 @@ fn optional_mdns(
     }
 }
 
+/// When to reconcile native relay groups. WebSockets always start immediately.
+pub enum RelayStartup {
+    OnListenAddress,
+    MissingTcp,
+    MissingQuic,
+    Immediate,
+}
+
 pub struct FungiSwarm;
 
 impl FungiSwarm {
@@ -51,10 +59,33 @@ impl FungiSwarm {
         idle_connection_timeout: Duration,
         apply: impl FnOnce(&mut TSwarm),
     ) -> Result<(SwarmControl, JoinHandle<()>)> {
-        let mdns = optional_mdns(mdns::tokio::Behaviour::new(
-            mdns::Config::default(),
-            keypair.public().to_peer_id(),
-        ));
+        Self::try_start_swarm(
+            keypair,
+            state,
+            relay_addresses,
+            idle_connection_timeout,
+            |swarm, _| {
+                apply(swarm);
+                Ok(RelayStartup::OnListenAddress)
+            },
+        )
+        .await
+    }
+
+    /// Run fallible listener setup before spawning any swarm tasks. The second
+    /// callback argument indicates denied interface monitoring with a relay configured.
+    pub async fn try_start_swarm(
+        keypair: Keypair,
+        state: State,
+        relay_addresses: Vec<Multiaddr>,
+        idle_connection_timeout: Duration,
+        apply: impl FnOnce(&mut TSwarm, bool) -> Result<RelayStartup>,
+    ) -> Result<(SwarmControl, JoinHandle<()>)> {
+        let mdns =
+            mdns::tokio::Behaviour::new(mdns::Config::default(), keypair.public().to_peer_id());
+        let watcher_denied =
+            matches!(&mdns, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+        let mdns = optional_mdns(mdns);
         let relay_peers = RelayPeers::new(relay_addresses);
 
         let direct = super::dns::ConfiguredDns::new(&keypair, state.clone(), relay_peers.clone())?;
@@ -72,7 +103,7 @@ impl FungiSwarm {
 
         let local_peer_id = *swarm.local_peer_id();
         let stream_control = swarm.behaviour().stream.new_control();
-        apply(&mut swarm);
+        let relay_startup = apply(&mut swarm, watcher_denied && !relay_peers.is_empty())?;
 
         let (swarm_caller_tx, swarm_caller_rx) = mpsc::unbounded_channel::<SwarmAsyncCall>();
         let (swarm_event_tx, swarm_event_rx) =
@@ -87,7 +118,7 @@ impl FungiSwarm {
             state,
         );
         let event_handle_future = handle_swarm_event(swarm_control.clone(), swarm_event_rx);
-        let relay_health_future = relay_management_loop(swarm_control.clone());
+        let relay_health_future = relay_management_loop(swarm_control.clone(), relay_startup);
         let connection_governance_future = connection_governance_loop(swarm_control.clone());
         let probe_pong_future = probe_pong_loop(swarm_control.clone());
 
@@ -154,11 +185,17 @@ async fn handle_swarm_event(
             } => {
                 handle_expired_listen_addr(&swarm_control, listener_id, address);
             }
+            SwarmEvent::ListenerError { listener_id, error } => {
+                log::warn!("Listener {listener_id} reported a recoverable error: {error}");
+            }
             SwarmEvent::ListenerClosed {
                 listener_id,
                 reason,
                 ..
             } => {
+                if let Err(error) = &reason {
+                    log::warn!("Listener {listener_id} closed: {error}");
+                }
                 handle_listener_closed(&swarm_control, listener_id, reason);
             }
             SwarmEvent::Behaviour(FungiBehavioursEvent::Mdns(event)) => {

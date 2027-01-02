@@ -69,15 +69,23 @@ impl ConfiguredDns {
     }
 }
 
+// Preserve the typed cause through Either and the boxed transports. Both
+// otherwise forward source() past the underlying socket error.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct DirectError<E>(#[source] E);
+
 // Mirror SwarmBuilder's TCP and QUIC stack so the policy can run immediately
 // outside the resolver.
 fn direct(key: &Keypair) -> anyhow::Result<Direct> {
     let tcp = tcp::tokio::Transport::new(tcp::Config::default())
+        .map_err(DirectError)
         .upgrade(Version::V1Lazy)
         .authenticate(noise::Config::new(key)?)
         .multiplex(yamux::Config::default())
         .map(|(peer, mux), _| (peer, StreamMuxerBox::new(mux)));
     let quic = quic::tokio::Transport::new(quic::Config::new(key))
+        .map_err(DirectError)
         .map(|(peer, mux), _| (peer, StreamMuxerBox::new(mux)));
     Ok(tcp
         .or_transport(quic)

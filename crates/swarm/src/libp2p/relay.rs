@@ -5,7 +5,7 @@ mod listener;
 mod loopback;
 
 use self::listener::{PendingListener, RelayListener};
-use super::SwarmControl;
+use super::{RelayStartup, SwarmControl};
 use crate::State;
 use anyhow::{Result, bail};
 use libp2p::{
@@ -343,10 +343,18 @@ pub(super) fn handle_relay_behaviour_event(
     }
 }
 
-pub(super) async fn relay_management_loop(swarm_control: SwarmControl) {
-    // WebSockets are outbound only. No local WS listener will trigger reconciliation.
+pub(super) async fn relay_management_loop(swarm_control: SwarmControl, startup: RelayStartup) {
+    // A missing transport cannot emit its own NewListenAddr. Start affected
+    // groups now, using the usual per-peer transport preference order.
     for group in swarm_control.relay_peers.groups() {
-        if group.contains_transport(RelayTransportKind::Ws)
+        let missing_listener = match startup {
+            RelayStartup::OnListenAddress => false,
+            RelayStartup::MissingTcp => group.contains_transport(RelayTransportKind::Tcp),
+            RelayStartup::MissingQuic => group.contains_transport(RelayTransportKind::Udp),
+            RelayStartup::Immediate => true,
+        };
+        if missing_listener
+            || group.contains_transport(RelayTransportKind::Ws)
             || group.contains_transport(RelayTransportKind::Wss)
         {
             spawn_relay_reconcile_task(&swarm_control, group);
