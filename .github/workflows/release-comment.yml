@@ -1,6 +1,36 @@
-name: Stable release from PR comment
+name: Stable release and candidate verification
+
+# Send /prepare-release once both master checks pass. A failed attempt requires owner dispatch.
+# Preserve the command spelling in the run name because Actions comparisons ignore case.
+run-name: >-
+  ${{ github.event_name == 'issue_comment' && github.actor_id == '274148099' &&
+      github.event.issue.pull_request && github.event.issue.state == 'closed' &&
+      github.event.comment.body == '/prepare-release' &&
+      format('{0} PR {1} at {2}', github.event.comment.body, github.event.issue.number, github.sha) ||
+      'Stable release and candidate verification' }}
+concurrency:
+  group: >-
+    ${{ github.event_name == 'issue_comment' && github.actor_id == '274148099' &&
+        github.event.comment.body == '/prepare-release' &&
+        format('stable-prepare-{0}-{1}', github.sha, github.event.issue.number) ||
+        format('stable-run-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Merged pull request number at the protected master tip
+        type: string
+        required: true
+      sha:
+        description: Full expected master commit SHA
+        type: string
+        required: true
+      tag:
+        description: Expected version tag to verify without publishing
+        type: string
+        required: true
   issue_comment:
     types: [created]
 
@@ -11,10 +41,12 @@ jobs:
     if: >-
       github.repository == 'enbop/fungi' && github.repository_id == '667026379' &&
       github.ref == 'refs/heads/master' && github.run_attempt == 1 &&
-      github.actor == 'Heap-Hop' && github.actor_id == '62206297' &&
       github.triggering_actor == github.actor &&
-      github.event.issue.pull_request && github.event.issue.state == 'closed' &&
-      github.event.comment.body == '/release'
+      ((github.event_name == 'workflow_dispatch' && github.actor == 'Heap-Hop' && github.actor_id == '62206297') ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.issue.state == 'closed' &&
+        ((github.actor == 'Heap-Hop' && github.actor_id == '62206297' && github.event.comment.body == '/release') ||
+         (github.actor == 'enbop-dev' && github.actor_id == '274148099' && github.event.comment.body == '/prepare-release'))))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -139,9 +171,49 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  verify-candidate:
+    needs: stage
+    if: >-
+      github.run_attempt == 1 &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'issue_comment' && github.actor_id == '274148099' &&
+        github.event.comment.body == '/prepare-release'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: select
+        run: python3 -I .github/scripts/release.py select
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          artifact-ids: ${{ steps.select.outputs.ids }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}/downloads
+      - run: python3 -I .github/scripts/release.py verify
+        env:
+          STAGE_IDS: ${{ steps.select.outputs.ids }}
+          GH_TOKEN: ${{ github.token }}
+      - name: Store candidate evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stable-evidence
+          path: ${{ runner.temp }}/candidate.json
+          if-no-files-found: error
+
   publish:
     needs: stage
-    if: github.run_attempt == 1
+    if: >-
+      github.event_name == 'issue_comment' && github.run_attempt == 1 &&
+      github.actor == 'Heap-Hop' && github.actor_id == '62206297' && github.event.comment.body == '/release'
     concurrency:
       group: fungi-stable-release
       cancel-in-progress: false
