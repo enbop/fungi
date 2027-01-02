@@ -39,7 +39,7 @@ def stable_source(release, assets):
     ref = public(f"git/ref/tags/{tag}")["object"]
     sha = ref["sha"]
     require(ref["type"] == "commit" and re.fullmatch("[a-f0-9]{40}", sha), "Expected a stable commit tag")
-    # The initial image predates /release. Pin the reviewed binaries for this tag only.
+    # Core v0.8.1 predates /release. Pin the reviewed binaries for this tag only.
     if tag == "v0.8.1":
         require(sha == "16efb360871e2d7d2c524ad1941cef04b189f6d2"
                 and assets["fungi-linux-x86_64.tar.gz"]["digest"] ==

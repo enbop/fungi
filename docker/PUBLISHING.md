@@ -5,6 +5,16 @@ for Linux amd64 and arm64 from a published Fungi release. It checks the release
 checksums, archive digests and OCI labels, then runs an isolated amd64 smoke
 test. Pull requests have read-only access and cannot publish.
 
+The image includes three [default services](README.md#default-services)
+and the Static Site welcome page. When updating a component, verify its
+release and checksums and review the bundled permissions. Test setup on an
+empty named volume and confirm an existing node keeps its service choices.
+Pin the release checksum lists in [assets.sh](assets.sh). The image keeps
+component licenses, notice archives, provenance and the corresponding
+Debian source packages for BusyBox and flock under `/opt/fungi/licenses`.
+Keep the Debian source versions and binary checksums in sync. The amd64
+and arm64 packages must come from the same signed Debian release.
+
 ## One-time setup
 
 1. Confirm the Docker Hub repository `enbop/fungi` exists and is public.

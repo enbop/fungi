@@ -73,11 +73,12 @@ fi
 cid=$("${compose[@]}" ps -q fungi)
 [[ $cid =~ ^[0-9a-f]{64}$ ]] || die 'Expected exactly one running node.'
 node() { docker exec "$cid" fungi "$@"; }
-for ((attempt=0; attempt<30; attempt++)); do
-    if local_id=$(node info id 2>/dev/null); then break; fi
+for ((attempt=0; attempt<120; attempt++)); do
+    if local_id=$(node info id 2>/dev/null) &&
+        docker exec "$cid" /bin/busybox test ! -e /home/nonroot/.fungi-setup-pending; then break; fi
     sleep 1
 done
-[[ $attempt -lt 30 ]] && valid_id "$local_id" || die 'No valid local ID. Check daemon logs.'
+[[ $attempt -lt 120 ]] && valid_id "$local_id" || die 'Setup or ID check failed. Inspect the container logs.'
 printf 'Local Peer ID: %s\n' "$local_id"
 
 if $export_id; then

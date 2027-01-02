@@ -3,7 +3,8 @@ set -euo pipefail
 docker compose -f docker/compose.yaml -f docker/workspace.yaml config --quiet
 docker compose -f docker/nightly.yaml -f docker/nightly-workspace.yaml config --quiet
 bash -n docker/start.sh
-bash -n docker/file-service.sh
+sh -n docker/first-start.sh
+sh -n docker/assets.sh
 plan="$RUNNER_TEMP/source.json"
 if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
     image=$(docker compose -f docker/compose.yaml config --images)
