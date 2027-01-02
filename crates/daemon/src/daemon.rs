@@ -23,7 +23,7 @@ use fungi_config::{
     direct_addresses::DirectAddressCache,
     trusted_devices::TrustedDevicesConfig,
 };
-use fungi_swarm::{FungiSwarm, PeerAddressSource, State, TSwarm};
+use fungi_swarm::{FungiSwarm, PeerAddressSource, RelayStartup, State};
 use fungi_util::keypair::get_keypair_from_dir;
 use libp2p::{Multiaddr, identity::Keypair, multiaddr::Protocol};
 use tokio::task::JoinHandle;
@@ -111,20 +111,27 @@ impl FungiDaemon {
         let idle_connection_timeout =
             Duration::from_secs(config.network.idle_connection_timeout_secs.max(30));
 
-        let (swarm_control, swarm_task) = FungiSwarm::start_swarm(
+        let mut listeners = DirectListeners::default();
+        let (swarm_control, swarm_task) = FungiSwarm::try_start_swarm(
             keypair,
             state.clone(),
             relay_addrs,
             idle_connection_timeout,
-            |swarm| {
-                apply_listen(swarm, &config).expect("failed to configure swarm listeners");
+            |swarm, can_fallback| {
+                listeners = apply_listen(&config, can_fallback, |addr| {
+                    swarm.listen_on(addr)?;
+                    Ok(())
+                })?;
+                Ok(listeners.relay_startup())
             },
         )
         .await?;
         let mdns_control = MdnsControl::new();
         // TODO duplicate with libp2p-mdns?
-        let device_info = mdns_device_info(&config, swarm_control.local_peer_id());
-        mdns_control.start(device_info.clone(), state.clone())?;
+        let device_info = mdns_device_info(&config, swarm_control.local_peer_id(), &listeners);
+        if listeners.any() {
+            mdns_control.start(device_info.clone(), state.clone())?;
+        }
         let connectivity =
             Connectivity::new(swarm_control.clone(), mdns_control, direct_address_cache);
 
@@ -334,19 +341,27 @@ fn hydrate_device_addresses(state: &State, devices_config: &DevicesConfig) {
     }
 }
 
-fn mdns_device_info(config: &FungiConfig, peer_id: libp2p::PeerId) -> DeviceInfo {
+fn mdns_device_info(
+    config: &FungiConfig,
+    peer_id: libp2p::PeerId,
+    listeners: &DirectListeners,
+) -> DeviceInfo {
     let mut device_info = DeviceInfo::this_device(peer_id, config.get_hostname());
 
     for ip in &device_info.private_ips {
-        let ip_version = if ip.contains(':') { "6" } else { "4" };
-        if config.network.listen_tcp_port != 0 {
+        let (ip_version, tcp, quic) = if ip.contains(':') {
+            ("6", listeners.tcp6, listeners.quic6)
+        } else {
+            ("4", listeners.tcp4, listeners.quic4)
+        };
+        if tcp && config.network.listen_tcp_port != 0 {
             device_info.multiaddrs.push(format!(
                 "/ip{ip_version}/{ip}/tcp/{}/p2p/{peer_id}",
                 config.network.listen_tcp_port
             ));
         }
 
-        if config.network.listen_udp_port != 0 {
+        if quic && config.network.listen_udp_port != 0 {
             device_info.multiaddrs.push(format!(
                 "/ip{ip_version}/{ip}/udp/{}/quic-v1/p2p/{peer_id}",
                 config.network.listen_udp_port
@@ -392,70 +407,165 @@ async fn restore_service_endpoint_listener(
     }
 }
 
-fn apply_listen(swarm: &mut TSwarm, config: &FungiConfig) -> Result<()> {
-    let tcp_addrs = [
-        Multiaddr::empty()
-            .with(Protocol::from(Ipv4Addr::UNSPECIFIED))
-            .with(Protocol::Tcp(config.network.listen_tcp_port)),
-        Multiaddr::empty()
-            .with(Protocol::from(Ipv6Addr::UNSPECIFIED))
-            .with(Protocol::Tcp(config.network.listen_tcp_port)),
-    ];
-    let quic_addrs = [
-        Multiaddr::empty()
-            .with(Protocol::from(Ipv6Addr::UNSPECIFIED))
-            .with(Protocol::Udp(config.network.listen_udp_port))
-            .with(Protocol::QuicV1),
-        Multiaddr::empty()
-            .with(Protocol::from(Ipv4Addr::UNSPECIFIED))
-            .with(Protocol::Udp(config.network.listen_udp_port))
-            .with(Protocol::QuicV1),
-    ];
+#[derive(Default)]
+struct DirectListeners {
+    tcp4: bool,
+    tcp6: bool,
+    quic4: bool,
+    quic6: bool,
+}
 
-    let mut tcp_listening = false;
-    let mut tcp_errors = Vec::new();
-    for addr in tcp_addrs {
-        match swarm.listen_on(addr.clone()) {
-            Ok(_) => tcp_listening = true,
-            Err(error) => {
-                log::warn!("Failed to listen on {addr}: {error}");
-                tcp_errors.push(format!("{addr}: {error}"));
-            }
+impl DirectListeners {
+    fn relay_startup(&self) -> RelayStartup {
+        match (self.tcp4 || self.tcp6, self.quic4 || self.quic6) {
+            (true, true) => RelayStartup::OnListenAddress,
+            (false, true) => RelayStartup::MissingTcp,
+            (true, false) => RelayStartup::MissingQuic,
+            (false, false) => RelayStartup::Immediate,
         }
     }
 
-    if !tcp_listening {
-        bail!(
-            "Failed to open any TCP listen address: {}",
-            tcp_errors.join("; ")
-        );
+    fn any(&self) -> bool {
+        self.tcp4 || self.tcp6 || self.quic4 || self.quic6
     }
+}
 
-    let mut quic_listening = false;
-    let mut quic_errors = Vec::new();
-    for addr in quic_addrs {
-        match swarm.listen_on(addr.clone()) {
-            Ok(_) => quic_listening = true,
-            Err(error) => {
-                log::warn!("Failed to listen on {addr}: {error}");
-                quic_errors.push(format!("{addr}: {error}"));
-            }
+fn permission_denied(error: &anyhow::Error) -> bool {
+    use std::io::{Error, ErrorKind};
+    let cause = error.root_cause();
+    let io = match cause.downcast_ref::<libp2p::quic::Error>() {
+        Some(libp2p::quic::Error::Io(io)) => Some(io),
+        _ => cause.downcast_ref::<Error>(),
+    };
+    io.is_some_and(|e| e.kind() == ErrorKind::PermissionDenied)
+}
+
+fn apply_listen(
+    config: &FungiConfig,
+    can_fallback: bool,
+    mut listen_on: impl FnMut(Multiaddr) -> Result<()>,
+) -> Result<DirectListeners> {
+    let tcp = config.network.listen_tcp_port;
+    let udp = config.network.listen_udp_port;
+    let ip4 = Multiaddr::empty().with(Protocol::Ip4(Ipv4Addr::UNSPECIFIED));
+    let ip6 = Multiaddr::empty().with(Protocol::Ip6(Ipv6Addr::UNSPECIFIED));
+    let mut failures = Vec::new();
+    let mut tcp_denied = true;
+    let mut quic_denied = true;
+    let mut listen = |addr: Multiaddr, denied: &mut bool| match listen_on(addr.clone()) {
+        Ok(_) => true,
+        Err(error) => {
+            // TransportError::Other has an empty Display implementation.
+            *denied &= permission_denied(&error);
+            let failure = format!("{addr}: {}", error.root_cause());
+            log::warn!("Failed to listen on {failure}");
+            failures.push(failure);
+            false
         }
-    }
+    };
+    let listeners = DirectListeners {
+        tcp4: listen(ip4.clone().with(Protocol::Tcp(tcp)), &mut tcp_denied),
+        tcp6: listen(ip6.clone().with(Protocol::Tcp(tcp)), &mut tcp_denied),
+        quic6: listen(
+            ip6.with(Protocol::Udp(udp)).with(Protocol::QuicV1),
+            &mut quic_denied,
+        ),
+        quic4: listen(
+            ip4.with(Protocol::Udp(udp)).with(Protocol::QuicV1),
+            &mut quic_denied,
+        ),
+    };
 
-    if !quic_listening && !quic_errors.is_empty() {
-        log::warn!(
-            "No QUIC listen address could be opened; continuing with TCP only: {}",
-            quic_errors.join("; ")
-        );
+    // Preserve fixed TCP port failures and never treat resource exhaustion
+    // or a port conflict as a restricted interface watcher.
+    if !listeners.tcp4 && !listeners.tcp6 {
+        if listeners.any() && tcp == 0 && tcp_denied {
+            log::warn!("No TCP listener available, continuing with QUIC only");
+        } else if !listeners.any()
+            && can_fallback
+            && tcp == 0
+            && udp == 0
+            && tcp_denied
+            && quic_denied
+        {
+            log::warn!(
+                "No direct listeners: interface monitoring denied. Continuing with outbound connections. Inbound circuits require a relay reservation."
+            );
+        } else {
+            bail!(
+                "Failed to open any TCP listen address: {}",
+                failures.join("; ")
+            );
+        }
+    } else if !listeners.quic4 && !listeners.quic6 {
+        log::warn!("No QUIC listen address could be opened, continuing with TCP only");
     }
-
-    Ok(())
+    Ok(listeners)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbound_fallback_requires_default_ports_and_permission_errors() {
+        use std::io::{Error, ErrorKind};
+        let denied = |_: Multiaddr| Err(Error::from(ErrorKind::PermissionDenied).into());
+        let mut config = FungiConfig::default();
+        assert!(!apply_listen(&config, true, denied).unwrap().any());
+        assert!(apply_listen(&config, false, denied).is_err());
+        for (tcp, kind) in [
+            (true, ErrorKind::AddrInUse),
+            (true, ErrorKind::Other),
+            (false, ErrorKind::AddrInUse),
+        ] {
+            let result = apply_listen(&config, true, |addr| {
+                if addr.iter().any(|p| matches!(p, Protocol::Tcp(_))) == tcp {
+                    return Err(Error::from(kind).into());
+                }
+                denied(addr)
+            });
+            assert!(result.is_err());
+        }
+        config.network.listen_tcp_port = 1234;
+        assert!(apply_listen(&config, true, denied).is_err());
+        config.network.listen_tcp_port = 0;
+        config.network.listen_udp_port = 1234;
+        assert!(apply_listen(&config, true, denied).is_err());
+    }
+
+    #[test]
+    fn a_working_quic_listener_survives_denied_ephemeral_tcp() {
+        let listeners = apply_listen(&FungiConfig::default(), false, |addr| {
+            if addr.iter().any(|p| matches!(p, Protocol::Tcp(_))) {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!listeners.tcp4 && !listeners.tcp6);
+        assert!(listeners.quic4 && listeners.quic6);
+    }
+
+    #[test]
+    fn one_quic_family_is_enough_when_ephemeral_tcp_is_denied() {
+        use std::io::{Error, ErrorKind};
+        let listeners = apply_listen(&FungiConfig::default(), false, |addr| {
+            if addr.iter().any(|p| matches!(p, Protocol::Tcp(_))) {
+                return Err(Error::from(ErrorKind::PermissionDenied).into());
+            }
+            if matches!(addr.iter().next(), Some(Protocol::Ip6(_))) {
+                return Err(Error::from(ErrorKind::AddrNotAvailable).into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(listeners.quic4 && !listeners.quic6);
+        assert!(matches!(
+            listeners.relay_startup(),
+            RelayStartup::MissingTcp
+        ));
+    }
 
     #[tokio::test]
     async fn completed_task_is_removed_after_its_result_is_joined() {

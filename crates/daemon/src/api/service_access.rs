@@ -111,7 +111,7 @@ mod tests {
         ServicePortProtocol, ServiceSource,
         test_support::{TestDaemon, spawn_connected_pair},
     };
-    use libp2p::swarm::dial_opts::DialOpts;
+    use libp2p::{Multiaddr, swarm::dial_opts::DialOpts};
     use std::time::Duration;
 
     #[tokio::test]
@@ -448,7 +448,34 @@ mod tests {
             .start_service_by_name(service_name.to_string())
             .await?;
         let server_peer_id = server.peer_id();
-        let server_addr = server.tcp_multiaddr();
+        // A wildcard listener can succeed for only one address family.
+        // Dial a loopback address that the server actually registered.
+        let port = server.tcp_port;
+        let loopbacks: [Multiaddr; 2] = [
+            format!("/ip4/127.0.0.1/tcp/{port}").parse()?,
+            format!("/ip6/::1/tcp/{port}").parse()?,
+        ];
+        let timeout = Duration::from_secs(5);
+        let start = std::time::Instant::now();
+        let server_addr = loop {
+            let candidates = loopbacks.clone();
+            let addr = server
+                .swarm_control()
+                .invoke_swarm(move |swarm| {
+                    candidates
+                        .into_iter()
+                        .find(|addr| swarm.listeners().any(|a| a == addr))
+                })
+                .await?;
+            if let Some(addr) = addr {
+                break addr;
+            }
+            anyhow::ensure!(
+                start.elapsed() < timeout,
+                "no TCP loopback listener on port {port}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         client
             .swarm_control()
             .invoke_swarm(move |swarm| {
@@ -460,7 +487,7 @@ mod tests {
             })
             .await??;
         client
-            .wait_connected(server.peer_id(), Duration::from_secs(5))
+            .wait_connected(server.peer_id(), timeout.saturating_sub(start.elapsed()))
             .await?;
         server
             .wait_connected(client.peer_id(), Duration::from_secs(5))

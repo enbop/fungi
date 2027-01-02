@@ -2,7 +2,10 @@ pub mod ext;
 use std::ops::Deref;
 
 use libp2p::{
-    dcutr, identify, identity::Keypair, mdns, ping as libp2p_ping, relay, swarm::NetworkBehaviour,
+    dcutr, identify,
+    identity::Keypair,
+    mdns, ping as libp2p_ping, relay,
+    swarm::{NetworkBehaviour, behaviour::toggle::Toggle},
 };
 
 use crate::State;
@@ -17,7 +20,7 @@ fn identify_user_agent() -> String {
 #[derive(NetworkBehaviour)]
 pub struct FungiBehaviours {
     pub stream: fungi_stream::Behaviour,
-    pub mdns: mdns::tokio::Behaviour,
+    pub mdns: Toggle<mdns::tokio::Behaviour>,
     ping: libp2p_ping::Behaviour,
     identify: identify::Behaviour,
     relay: relay::client::Behaviour,
@@ -38,7 +41,7 @@ impl FungiBehaviours {
     pub fn new(
         keypair: &Keypair,
         relay: relay::client::Behaviour,
-        mdns: mdns::tokio::Behaviour,
+        mdns: impl Into<Option<mdns::tokio::Behaviour>>,
         state: State,
     ) -> Self {
         let peer_id = keypair.public().to_peer_id();
@@ -53,7 +56,7 @@ impl FungiBehaviours {
 
         Self {
             stream: fungi_stream::Behaviour::new(global_allow_list),
-            mdns,
+            mdns: Toggle::from(mdns.into()),
             ping: libp2p_ping::Behaviour::new(libp2p_ping::Config::new()),
             identify,
             relay,
