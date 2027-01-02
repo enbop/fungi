@@ -44,10 +44,7 @@ impl ProcessId {
             return Ok(None);
         }
         // A reused PID, different executable, or changed command is not ours.
-        let mut replaced_exe = exe.as_os_str().to_os_string();
-        replaced_exe.push(" (deleted)");
-        let executable_matches = process.exe() == Some(exe)
-            || (cfg!(target_os = "linux") && process.exe() == Some(Path::new(&replaced_exe)));
+        let executable_matches = matches_executable(process, exe);
         // Rebuilding a binary unlinks the old image on Linux. PID/start time
         // and exact arguments still identify that same running lab process.
         let Some(started_at) = start_identity(process)? else {
@@ -73,6 +70,21 @@ impl ProcessId {
         Ok(self.inspect(exe, args)?.is_some())
     }
 
+    fn stopped_after_signal(&self, system: System, exe: &Path, args: &[OsString]) -> Result<bool> {
+        // Linux can drop the command line before stat reports a zombie.
+        // sysinfo may already have read exe. Only keep polling here; each
+        // signal still requires a fresh, complete identity in inspect().
+        #[cfg(target_os = "linux")]
+        if let Some(process) = system.process(Pid::from_u32(self.pid))
+            && process.cmd().is_empty()
+            && (process.exe().is_none() || matches_executable(process, exe))
+            && start_identity(process)? == Some(self.started_at)
+        {
+            return Ok(false);
+        }
+        Ok(self.inspect_snapshot(system, exe, args)?.is_none())
+    }
+
     pub(crate) fn stop(&self, exe: &Path, args: &[OsString]) -> Result<()> {
         for signal in [Signal::Term, Signal::Kill] {
             let Some(system) = self.inspect(exe, args)? else {
@@ -84,7 +96,7 @@ impl ProcessId {
             }
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
-                if !self.running(exe, args)? {
+                if self.stopped_after_signal(System::new_all(), exe, args)? {
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(100));
@@ -92,6 +104,13 @@ impl ProcessId {
         }
         bail!("lab pid {} did not stop", self.pid)
     }
+}
+
+fn matches_executable(process: &sysinfo::Process, exe: &Path) -> bool {
+    let mut replaced_exe = exe.as_os_str().to_os_string();
+    replaced_exe.push(" (deleted)");
+    process.exe() == Some(exe)
+        || (cfg!(target_os = "linux") && process.exe() == Some(Path::new(&replaced_exe)))
 }
 
 fn start_identity(process: &sysinfo::Process) -> Result<Option<u64>> {
@@ -180,6 +199,52 @@ impl Drop for ChildGuard {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_identity_can_only_delay_exit_confirmation() {
+        use sysinfo::{ProcessRefreshKind, RefreshKind, UpdateKind};
+
+        let exe = std::fs::canonicalize("/bin/sleep").unwrap();
+        let args = [OsString::from("60")];
+        let mut child = ChildGuard::spawn(Command::new("/bin/sleep").args(&args)).unwrap();
+        let id = ProcessId::capture(child.child().id()).unwrap();
+        // Model a live stat with no cmdline, with and without the earlier exe read.
+        let incomplete = |exe| {
+            System::new_with_specifics(
+                RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().with_exe(exe)),
+            )
+        };
+        for read in [UpdateKind::Never, UpdateKind::Always] {
+            assert!(id.inspect_snapshot(incomplete(read), &exe, &args).is_err());
+            assert!(
+                !id.stopped_after_signal(incomplete(read), &exe, &args)
+                    .unwrap()
+            );
+        }
+
+        let stale = ProcessId {
+            started_at: id.started_at + 1,
+            ..id
+        };
+        let wrong = Path::new("/wrong/exe");
+        assert!(
+            stale
+                .stopped_after_signal(incomplete(UpdateKind::Never), &exe, &args)
+                .is_err()
+        );
+        assert!(
+            id.stopped_after_signal(incomplete(UpdateKind::Always), wrong, &args)
+                .is_err()
+        );
+        assert!(stale.stop(&exe, &args).is_err());
+        assert!(id.stop(wrong, &args).is_err());
+        assert!(id.stop(&exe, &[OsString::from("61")]).is_err());
+        child.ensure_running().unwrap();
+
+        let snapshot = incomplete(UpdateKind::Never);
+        child.stop().unwrap();
+        assert!(id.stopped_after_signal(snapshot, &exe, &args).unwrap());
+    }
 
     #[test]
     fn an_exit_during_inspection_overrides_the_earlier_live_snapshot() {
