@@ -29,6 +29,18 @@ use tokio::{
     task::JoinHandle,
 };
 
+fn optional_mdns(
+    result: std::io::Result<mdns::tokio::Behaviour>,
+) -> Option<mdns::tokio::Behaviour> {
+    match result {
+        Ok(behaviour) => Some(behaviour),
+        Err(error) => {
+            log::warn!("Failed to initialize libp2p mDNS, continuing without it: {error}");
+            None
+        }
+    }
+}
+
 pub struct FungiSwarm;
 
 impl FungiSwarm {
@@ -39,8 +51,10 @@ impl FungiSwarm {
         idle_connection_timeout: Duration,
         apply: impl FnOnce(&mut TSwarm),
     ) -> Result<(SwarmControl, JoinHandle<()>)> {
-        let mdns =
-            mdns::tokio::Behaviour::new(mdns::Config::default(), keypair.public().to_peer_id())?;
+        let mdns = optional_mdns(mdns::tokio::Behaviour::new(
+            mdns::Config::default(),
+            keypair.public().to_peer_id(),
+        ));
         let relay_peers = RelayPeers::new(relay_addresses);
 
         let direct = super::dns::ConfiguredDns::new(&keypair, state.clone(), relay_peers.clone())?;
@@ -417,5 +431,19 @@ fn handle_outgoing_connection_error(
         .remove(&peer_id)
     {
         completer.complete(Err(error));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mdns_permission_error_disables_discovery() {
+        let key = Keypair::generate_ed25519();
+        let (_, relay) = libp2p::relay::client::new(key.public().to_peer_id());
+        let mdns = optional_mdns(Err(std::io::ErrorKind::PermissionDenied.into()));
+        let behaviour = FungiBehaviours::new(&key, relay, mdns, State::new(Default::default()));
+        assert!(!behaviour.mdns.is_enabled());
     }
 }
