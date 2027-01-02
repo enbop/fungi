@@ -1,0 +1,63 @@
+name: Check Docker image
+
+on:
+  pull_request:
+    paths:
+      - 'docker/**'
+      - '.github/workflows/docker-*.yml'
+      - '.github/scripts/docker-*'
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    outputs:
+      archive:
+        value: ${{ jobs.check.outputs.archive }}
+      revision:
+        value: ${{ jobs.check.outputs.revision }}
+      release:
+        value: ${{ jobs.check.outputs.release }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      archive: ${{ steps.upload.outputs.artifact-id }}
+      revision: ${{ steps.build.outputs.revision }}
+      release: ${{ steps.build.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release checks offline
+        run: python3 -I .github/scripts/docker-source-test.py
+      - name: Verify the published release and its staged Linux artifacts
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/docker-source.py > "$RUNNER_TEMP/source.json"
+      - name: Verify the release and build both Linux images
+        id: build
+        env:
+          TAG: ${{ inputs.tag }}
+        run: bash .github/scripts/docker-build.sh
+      - name: Check both architectures and start the amd64 node offline
+        run: bash .github/scripts/docker-smoke.sh
+      - name: Save the checked OCI archive for this dispatch
+        if: github.event_name == 'workflow_dispatch'
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fungi-oci-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fungi.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

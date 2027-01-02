@@ -1,0 +1,17 @@
+name: fungi
+services:
+  fungi:
+    image: ghcr.io/enbop/fungi:v0.8.1
+    restart: unless-stopped
+    environment:
+      FUNGI_LOG_STDIO: "1"
+      FUNGI_LOG_LEVEL: "warn,fungi::commands::fungi_daemon=info"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - data:/home/nonroot
+
+volumes:
+  data:

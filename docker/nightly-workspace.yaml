@@ -1,0 +1,8 @@
+services:
+  nightly:
+    volumes:
+      - type: bind
+        source: ./FungiDev/workspace
+        target: /home/nonroot/FungiDev/workspace
+        bind:
+          create_host_path: false
