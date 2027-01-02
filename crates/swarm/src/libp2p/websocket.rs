@@ -348,6 +348,17 @@ mod tests {
     #[tokio::test]
     async fn websocket_limits_apply_per_message_not_per_stream() -> anyhow::Result<()> {
         use libp2p::futures::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_tungstenite::tungstenite::{
+            Error,
+            error::CapacityError,
+            protocol::frame::{
+                FrameHeader,
+                coding::{Data, OpCode},
+            },
+        };
+        const LIMIT: usize = 1024 * 1024;
+        const OVERSIZE: usize = LIMIT + 1;
+        assert_eq!(limits().max_message_size, Some(LIMIT));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let client = async {
@@ -366,9 +377,11 @@ mod tests {
             }
             let err = io.read_exact(&mut data).await.unwrap_err();
             assert!(matches!(
-                err.get_ref()
-                    .and_then(|e| e.downcast_ref::<tokio_tungstenite::tungstenite::Error>()),
-                Some(tokio_tungstenite::tungstenite::Error::Capacity(_))
+                err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                Some(Error::Capacity(CapacityError::MessageTooLong {
+                    size: OVERSIZE,
+                    max_size: LIMIT
+                }))
             ));
             Ok::<_, anyhow::Error>(())
         };
@@ -379,7 +392,15 @@ mod tests {
                 ws.send(msg.clone()).await?;
                 assert_eq!(ws.next().await.unwrap()?, msg);
             }
-            ws.send(Message::binary(vec![0; 1024 * 1024 + 1])).await?;
+            // Tungstenite rejects an oversized frame as soon as it reads the header.
+            // Sending the body would race the client closing the connection.
+            let mut header = Vec::new();
+            FrameHeader {
+                opcode: OpCode::Data(Data::Binary),
+                ..Default::default()
+            }
+            .format(OVERSIZE as u64, &mut header)?;
+            ws.get_mut().write_all(&header).await?;
             Ok::<_, anyhow::Error>(())
         };
         timeout(Duration::from_secs(10), async {
