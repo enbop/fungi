@@ -105,12 +105,16 @@ class StableTests(unittest.TestCase):
                 release.main("check")
             self.refs.clear()
 
-    def test_select_only_this_run(self):
+    def artifacts(self):
         run = dict(id=release.RUN, head_sha=release.SHA, head_branch="master",
                    repository_id=release.REPO_ID, head_repository_id=release.REPO_ID)
         items = [dict(name=name, id=i, workflow_run=run, expired=False, size_in_bytes=10,
                       digest="sha256:" + "0" * 64) for i, name in enumerate(release.STAGES, 1)]
         self.responses[f"actions/runs/{release.RUN}/artifacts?per_page=100"] = dict(total_count=6, artifacts=items)
+        return run, items
+
+    def test_select_only_this_run(self):
+        run, items = self.artifacts()
         release.main("select")
         self.assertEqual(Path("output").read_text().strip(), "ids=1,2,3,4,5,6")
         for obj, change in ((run, dict(id=0)), (run, dict(head_sha="b" * 40)), (items[0], dict(id=2)),
@@ -128,6 +132,127 @@ class StableTests(unittest.TestCase):
             with patch.dict(os.environ, PLATFORM=target, TARGET=target):
                 release.main("package")
             Path("package").rename(Path("downloads", name))
+
+    def proposal(self):
+        author = dict(login="enbop-dev", id=274148099)
+        self.enterContext(patch.dict(os.environ, GITHUB_ACTOR=author["login"], GITHUB_ACTOR_ID=str(author["id"]),
+                                     GITHUB_TRIGGERING_ACTOR=author["login"]))
+        self.event["sender"] = author
+        self.comment.update(body="/prepare-release", user=author)
+        Path("event.json").write_text(json.dumps(self.event))
+        self.run_info.update(actor=author, triggering_actor=author, run_number=12,
+                             display_title=f"/prepare-release PR 8 at {release.SHA}")
+        page = dict(total_count=1, workflow_runs=[self.run_info])
+        key = f"actions/workflows/release-comment.yml/runs?event=issue_comment&head_sha={release.SHA}"
+        self.responses[key + "&actor=enbop-dev&per_page=100"] = page
+        return page
+
+    def test_proposal_checks_identity_command_and_merged_target(self):
+        self.proposal()
+        release.main("check")
+        self.unedited.assert_called_once_with("C", "/prepare-release")
+        for env in (dict(GITHUB_ACTOR_ID="1"), dict(GITHUB_TRIGGERING_ACTOR="Heap-Hop"),
+                    dict(GITHUB_RUN_ATTEMPT="2")):
+            with patch.dict(os.environ, env), self.assertRaises(SystemExit):
+                release.main("check")
+        for obj, fields in ((self.run_info, dict(actor=dict(login="enbop-dev", id=1))),
+                            (self.run_info, dict(head_sha="b" * 40)), (self.pr, dict(merged=False)),
+                            (self.branch, dict(protected=False)), (self.branch, dict(commit=dict(sha="b" * 40))),
+                            (self.comment, dict(user=dict(login="enbop-dev", id=1))),
+                            (self.tests["tests.yml"], dict(conclusion="skipped"))):
+            with patch.dict(obj, fields), self.assertRaises(SystemExit):
+                release.main("check")
+        self.unedited.return_value = False
+        with self.assertRaisesRegex(SystemExit, "Comment changed"):
+            release.main("check")
+        self.unedited.return_value = True
+        for body in ("/release", "/prepare-release ", "/PREPARE-RELEASE", "/prepare-release\n/release"):
+            with patch.dict(self.comment, body=body), self.assertRaisesRegex(SystemExit, "Unauthorized"):
+                Path("event.json").write_text(json.dumps(self.event))
+                release.main("check")
+        self.assertFalse(self.writes)
+
+    def test_proposal_admits_only_first_run(self):
+        page = self.proposal()
+        page["total_count"] += 1
+        with self.assertRaisesRegex(SystemExit, "Incomplete"):
+            release.main("check")
+        other = dict(self.run_info, id=999, run_number=13)
+        page["workflow_runs"].append(other)
+        release.main("check")
+        other.update(run_number=11)
+        for status in ("queued", "in_progress", "completed"):
+            with patch.dict(other, status=status), self.assertRaisesRegex(SystemExit, "Duplicate"):
+                release.main("check")
+        other.update(display_title=f"/PREPARE-RELEASE PR 8 at {release.SHA}")
+        release.main("check")
+
+    def test_proposal_only_stages_and_verifies(self):
+        self.proposal()
+        self.artifacts()
+        self.stage()
+        release.main("select")
+        with patch.dict(os.environ, STAGE_IDS="1,2,3,4,5,6"):
+            release.main("verify")
+            report = json.loads(Path("candidate.json").read_bytes())
+            self.assertEqual((report["comment"], report["pr"], report["sha"], report["tag"]),
+                             (9, 8, release.SHA, release.TAG))
+            self.assertEqual(len(report["stages"]), 6)
+            self.assertEqual(len(report["assets"]), 12)
+            manifest = Path("downloads/stable-linux-x86_64/manifest.json")
+            manifest.write_text(json.dumps(dict(json.loads(manifest.read_bytes()), comment=10)))
+            with self.assertRaisesRegex(SystemExit, "Manifest mismatch"):
+                release.main("verify")
+        with self.assertRaisesRegex(SystemExit, "cannot publish"):
+            release.main("publish")
+        with self.assertRaisesRegex(SystemExit, "Unauthorized"):
+            release.authorize()
+        self.assertFalse(self.writes)
+
+    def dispatch(self):
+        self.enterContext(patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"))
+        inputs = dict(pr="8", sha=release.SHA, tag=release.TAG)
+        self.run_info.update(event="workflow_dispatch", created_at="2")
+        event = dict(repository=self.event["repository"], sender=self.event["sender"], inputs=inputs)
+        Path("event.json").write_text(json.dumps(event))
+        return event
+
+    def test_candidate_requires_owner_and_exact_target(self):
+        event = self.dispatch()
+        release.main("check")
+        with self.assertRaisesRegex(SystemExit, "cannot publish"):
+            release.main("publish")
+        with patch.dict(os.environ, GITHUB_ACTOR_ID="1"), self.assertRaisesRegex(SystemExit, "Unauthorized"):
+            release.main("check")
+        with patch.dict(self.run_info, event="push"), self.assertRaisesRegex(SystemExit, "Wrong candidate run"):
+            release.main("check")
+        with patch.dict(self.tests["android-tests.yml"], conclusion="skipped"), self.assertRaises(SystemExit):
+            release.main("check")
+        for fields in (dict(pr="08"), dict(sha="b" * 40), dict(tag="v0.0.0"), dict(channel="nightly")):
+            with patch.dict(event["inputs"], fields), self.assertRaisesRegex(SystemExit, "target"):
+                Path("event.json").write_text(json.dumps(event))
+                release.main("check")
+        self.assertFalse(self.writes)
+
+    def test_candidate_binds_verified_packages_to_selected_artifacts(self):
+        self.dispatch()
+        _, artifacts = self.artifacts()
+        self.stage()
+        release.main("select")
+        ids = Path("output").read_text().strip().removeprefix("ids=")
+        with patch.dict(os.environ, STAGE_IDS=ids):
+            release.main("verify")
+            report = json.loads(Path("candidate.json").read_bytes())
+            self.assertEqual((report["run_id"], report["sha"], report["tag"], report["pr"]),
+                             (release.RUN, release.SHA, release.TAG, 8))
+            self.assertEqual(report["stages"].keys(), release.STAGES.keys())
+            self.assertEqual(len(report["assets"]), 12)
+            with patch.dict(artifacts[0], id=999), self.assertRaisesRegex(SystemExit, "selection changed"):
+                release.main("verify")
+            Path("downloads/stable-android-aarch64/manifest.json").write_text("{}")
+            with self.assertRaisesRegex(SystemExit, "Manifest mismatch"):
+                release.main("verify")
+        self.assertFalse(self.writes)
 
     def test_invalid_markers_with_valid_archive_hashes(self):
         marker = f"\0fungi-build-v1:{release.VERSION}:stable:{release.SHA[:12]}\0".encode()
