@@ -1,0 +1,123 @@
+name: Publish verified stable candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      receipt:
+        description: Signed stable release approval for the current master commit
+        required: true
+        type: string
+
+permissions: {}
+env:
+  STABLE_MODE: ${{ vars.FUNGI_STABLE_MODE }}
+  CONTROLLER_ID: ${{ vars.FUNGI_CONTROLLER_ID }}
+  CONTROLLER_ED25519: ${{ vars.FUNGI_CONTROLLER_ED25519 }}
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'enbop/fungi' && github.repository_id == '667026379' &&
+      github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      transfer: ${{ steps.transfer.outputs.artifact-id }}
+      snapshot: ${{ steps.verify.outputs.snapshot }}
+    steps:
+      # Invalid requests should fail visibly before checkout, even with publishing disabled.
+      - name: Require configured controller
+        env:
+          ENABLED: >-
+            ${{ github.run_attempt == 1 && vars.FUNGI_STABLE_MODE == 'dispatch' &&
+                vars.FUNGI_CONTROLLER_ID != '' && github.actor_id == vars.FUNGI_CONTROLLER_ID &&
+                github.triggering_actor == github.actor }}
+        run: test "$ENABLED" = true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: verify
+        run: python3 -I .github/scripts/publish_candidate.py verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-stable-assets
+          path: ${{ runner.temp }}/verified
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Require verified transfer
+        env:
+          TRANSFER: ${{ steps.transfer.outputs.artifact-id }}
+          SNAPSHOT: ${{ steps.verify.outputs.snapshot }}
+        run: test -n "$TRANSFER" && test -n "$SNAPSHOT"
+
+  tap-access:
+    needs: verify
+    if: github.run_attempt == 1
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require tap access before changing the release
+        env:
+          GH_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
+        run: |
+          test -n "$GH_TOKEN"
+          gh api repos/enbop/homebrew-fungi | jq -e '.permissions.push == true'
+
+  publish:
+    needs: [verify, tap-access]
+    if: >-
+      github.run_attempt == 1 && vars.FUNGI_STABLE_MODE == 'dispatch' &&
+      github.actor_id == vars.FUNGI_CONTROLLER_ID && github.triggering_actor == github.actor &&
+      needs.verify.outputs.transfer != '' && needs.verify.outputs.snapshot != ''
+    concurrency:
+      group: fungi-stable-release
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.transfer }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/verified
+      - name: Verify and publish all twelve assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT: ${{ needs.verify.outputs.snapshot }}
+        run: python3 -I .github/scripts/publish_candidate.py publish
+
+  tap:
+    needs: publish
+    if: github.run_attempt == 1
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      # On dispatch failure, check the tap run and retry only the tap update manually.
+      - name: Request Homebrew update
+        env:
+          TAP_REPO_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
+        run: |
+          status=$(curl -fsS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $TAP_REPO_TOKEN" \
+            -d '{"event_type":"update_fungi_tap","client_payload":{"channel":"stable"}}' \
+            https://api.github.com/repos/enbop/homebrew-fungi/dispatches)
+          test "$status" = 204
+          echo "Homebrew dispatch accepted. Check the tap workflow for completion."

@@ -84,6 +84,10 @@ def check_target(number, requested_at):
                 and test["path"] == f".github/workflows/{workflow}"
                 and test["head_branch"] == "master" and test["head_sha"] == SHA and test["event"] == "push"
                 and test["status"] == "completed" and test["conclusion"] == "success", f"Check {workflow}")
+    check_master()
+
+
+def check_master():
     branch = api("branches/master")
     require(branch["name"] == "master" and branch["commit"]["sha"] == SHA, "Master moved")
     require(branch.get("protected") is True, "Enable branch protection on master for stable builds")
@@ -186,7 +190,7 @@ def write(path, body, method="POST"):
         connection.close()
 
 
-def publish(assets, notes):
+def publish(assets, notes, *, reauthorize=authorize, before_write=None):
     ref = f"refs/tags/{TAG}"
 
     def check_tag():
@@ -205,11 +209,15 @@ def publish(assets, notes):
                 "Asset mismatch")
         return ids
 
+    reauthorize()
     available()
-    authorize()
+    if before_write:
+        before_write()
     # Reserve once. Leave the tag and any draft for manual recovery on failure.
     write("git/refs", {"ref": ref, "sha": SHA})
     check_tag()
+    if before_write:
+        before_write()
     created = write("releases", {"tag_name": TAG, "target_commitish": SHA, "name": TAG,
                                  "draft": True, "body": notes})
     require(created["tag_name"] == TAG and created["draft"] is True and created["prerelease"] is False
@@ -220,10 +228,12 @@ def publish(assets, notes):
         require(len(data) == size and "sha256:" + hashlib.sha256(data).hexdigest() == digest, "Staged asset changed")
         write(f"{path}/assets?name={name}", data)
 
-    authorize()
+    reauthorize()
     available(created["id"])
-    check_tag()
     uploaded = check_release(api(path), True)
+    check_tag()
+    if before_write:
+        before_write()
     public = write(path, {"draft": False, "prerelease": False, "make_latest": "true"}, "PATCH")
     require(check_release(public, False) == uploaded, "Published assets changed")
     check_tag()
@@ -236,16 +246,21 @@ def candidate_evidence(metadata):
     assets = verify_packages(STAGES, "stable", **metadata)
     artifacts = stage_artifacts()
     require(os.environ["STAGE_IDS"] == ",".join(str(a["id"]) for a in artifacts), "Stage selection changed")
+    (TEMP / "candidate.json").write_bytes(candidate_report(metadata, assets, artifacts))
+
+
+def candidate_report(metadata, assets, artifacts, source_run=RUN):
+    from nightly import TEMP
     stages = {}
     for artifact in artifacts:
         name = artifact["name"]
         manifest = TEMP / "downloads" / name / "manifest.json"
         stages[name] = dict(id=artifact["id"], digest=artifact["digest"],
                             manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
-    report = dict(schema=1, repo=REPO, repo_id=REPO_ID, run_id=RUN, attempt=1, sha=SHA, channel="stable",
+    report = dict(schema=1, repo=REPO, repo_id=REPO_ID, run_id=source_run, attempt=1, sha=SHA, channel="stable",
                   version=VERSION, **metadata, stages=stages,
                   assets={name: dict(size=size, digest=digest) for name, (_, size, digest) in assets.items()})
-    (TEMP / "candidate.json").write_bytes(json.dumps(report, sort_keys=True, separators=(",", ":")).encode())
+    return json.dumps(report, sort_keys=True, separators=(",", ":")).encode()
 
 
 def main(command):

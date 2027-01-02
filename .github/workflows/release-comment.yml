@@ -45,7 +45,8 @@ jobs:
       ((github.event_name == 'workflow_dispatch' && github.actor == 'Heap-Hop' && github.actor_id == '62206297') ||
        (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
         github.event.issue.state == 'closed' &&
-        ((github.actor == 'Heap-Hop' && github.actor_id == '62206297' && github.event.comment.body == '/release') ||
+        (((vars.FUNGI_STABLE_MODE == '' || vars.FUNGI_STABLE_MODE == 'comment') &&
+          github.actor == 'Heap-Hop' && github.actor_id == '62206297' && github.event.comment.body == '/release') ||
          (github.actor == 'enbop-dev' && github.actor_id == '274148099' && github.event.comment.body == '/prepare-release'))))
     runs-on: ubuntu-latest
     permissions:
@@ -213,6 +214,7 @@ jobs:
     needs: stage
     if: >-
       github.event_name == 'issue_comment' && github.run_attempt == 1 &&
+      (vars.FUNGI_STABLE_MODE == '' || vars.FUNGI_STABLE_MODE == 'comment') &&
       github.actor == 'Heap-Hop' && github.actor_id == '62206297' && github.event.comment.body == '/release'
     concurrency:
       group: fungi-stable-release

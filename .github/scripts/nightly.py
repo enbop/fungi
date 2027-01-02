@@ -171,14 +171,19 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def manifest(folder, platform, attempt, channel="nightly", **metadata):
+def package_names(platform):
     archive = f"fungi-{platform}.tar.gz"
     names = {archive}
     if platform != "android-aarch64":
         names.add(archive + ".sha256")
     if platform == "linux-x86_64":
         names.add(PROTO.name)
-    return dict(repo=REPO, repo_id=REPO_ID, run_id=RUN, attempt=attempt, sha=SHA,
+    return names
+
+
+def manifest(folder, platform, attempt, channel="nightly", *, source_run=RUN, **metadata):
+    names = package_names(platform)
+    return dict(repo=REPO, repo_id=REPO_ID, run_id=source_run, attempt=attempt, sha=SHA,
                 target=platform, channel=channel, version=VERSION, **metadata,
                 files={name: digest(folder / name) for name in names})
 
@@ -232,7 +237,7 @@ def verify():
     return verify_packages(names, "nightly")
 
 
-def verify_packages(names, channel, **metadata):
+def verify_packages(names, channel, *, source_run=RUN, **metadata):
     root = TEMP / "downloads"
     require({p.name for p in root.iterdir()} == names.keys(), "Unexpected download set")
     assets = {}
@@ -240,7 +245,7 @@ def verify_packages(names, channel, **metadata):
         folder = root / name
         require(not folder.is_symlink() and all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0
                                                 for p in folder.iterdir()), f"Invalid files in {name}")
-        expected = manifest(folder, platform, attempt, channel, **metadata)
+        expected = manifest(folder, platform, attempt, channel, source_run=source_run, **metadata)
         require(json.loads((folder / "manifest.json").read_text()) == expected
                 and {p.name for p in folder.iterdir()} == set(expected["files"]) | {"manifest.json"},
                 f"Manifest mismatch for {name}")
